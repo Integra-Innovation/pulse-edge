@@ -117,6 +117,7 @@ export interface BufferStatus {
   minFreeBytes: number;
   diskFreeBytes: number | null; // null = the system could not tell
   memorySeconds: number;
+  backfillRowsPerSecond: number;
   pendingRows: number;
   memoryRows: number;
   oldestPendingUtc: string | null;
@@ -124,7 +125,7 @@ export interface BufferStatus {
   daysAtCurrentRate: number | null;
   maxDays: number;
   rejectedRows: number;
-  settings: { maxBufferMb: number | null; minFreeDiskMb: number | null; memorySeconds: number | null };
+  settings: { maxBufferMb: number | null; minFreeDiskMb: number | null; memorySeconds: number | null; backfillRowsPerSecond: number | null };
 }
 
 export interface OeeOutboxItem {

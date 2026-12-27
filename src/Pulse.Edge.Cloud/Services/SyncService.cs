@@ -14,18 +14,31 @@ public class SyncService
     private readonly ILogger<SyncService> _logger;
     private readonly QueueStorageService _storageService;
     private readonly CloudClient _cloudClient;
+    private readonly TimeProvider _clock;
 
     private const int MaxBadRowsInARow = 3;
     private int _badRequestsInARow; // single rows answered with 400 since the last success
 
+    private const int MaxBatchRows = 500;
+    private const int MaxRequestBytes = 900_000;
+    private static readonly TimeSpan PausedBacklogInterval = TimeSpan.FromMinutes(1);
+
+    // What the latest 202 said. True until the first one after a start: that request carries live
+    // rows, or backlog marked as late, and its answer tells which cloud this is.
+    private bool _cloudTakesLateRows = true;
+    private readonly Dictionary<string, DateTime> _newestSent = []; // per source, unmarked rows only
+    private long _nextBacklogAt = long.MinValue;
+
     public SyncService(
         ILogger<SyncService> logger,
         QueueStorageService storageService,
-        CloudClient cloudClient)
+        CloudClient cloudClient,
+        TimeProvider? clock = null)
     {
         _logger = logger;
         _storageService = storageService;
         _cloudClient = cloudClient;
+        _clock = clock ?? TimeProvider.System;
     }
 
     // Runs indefinitely in the background to send buffered records to PULSE Cloud
@@ -38,6 +51,7 @@ public class SyncService
         while (!stoppingToken.IsCancellationRequested)
         {
             bool processedAnyData = false;
+            var idleTime = TimeSpan.FromSeconds(2);
 
             try
             {
@@ -66,6 +80,7 @@ public class SyncService
                     {
                         var step = await SyncTelemetryOnceAsync(config!, currentBaseUrl);
                         processedAnyData = step.ProcessedAny;
+                        if (step.NextBacklogIn is { } next && next < idleTime) idleTime = next;
                         if (step.BackOff)
                         {
                             // Back off slightly on failure
@@ -87,16 +102,17 @@ public class SyncService
                 _logger.LogError(ex, "Unexpected error in Sync Service worker loop.");
             }
 
-            // If no data was present in the queues, sleep for 2 seconds before looking again
+            // If no data was present in the queues, sleep before looking again: 2 seconds,
+            // or less when the backlog lane may go on sooner
             if (!processedAnyData)
             {
-                await Task.Delay(2000, stoppingToken);
+                await Task.Delay(idleTime, stoppingToken);
             }
         }
     }
 
-    /// <summary>What one telemetry step did: whether a batch was sent, and whether to back off.</summary>
-    public readonly record struct TelemetryStep(bool ProcessedAny, bool BackOff);
+    /// <summary>What one telemetry step did: whether a batch was sent, whether to back off, and when the backlog lane may send again.</summary>
+    public readonly record struct TelemetryStep(bool ProcessedAny, bool BackOff, TimeSpan? NextBacklogIn = null);
 
     /// <summary>How the stored history-paused state must change after a delivered (202) batch.</summary>
     public enum HistoryPauseChange { None, Set, Clear }
@@ -116,19 +132,59 @@ public class SyncService
     }
 
     /// <summary>
-    /// Takes one pending telemetry batch from the buffer, oldest first, and sends it.
+    /// One upload round. Two lanes, so an operator sees current readings right after an outage
+    /// instead of hours later:
+    ///
+    ///   1. live: rows from the last seconds, straight from memory, as fast as they come;
+    ///   2. backlog: older rows from the block files, oldest first, at a limited speed.
+    ///
+    /// A backlog row older than one already sent for the same source is marked <c>historical</c>,
+    /// so the cloud stores it but does not judge alarms by it. A cloud that does not say it
+    /// understands the mark gets everything in one line, oldest first, unmarked.
     /// </summary>
     public async Task<TelemetryStep> SyncTelemetryOnceAsync(DeviceConfig config, string baseUrl)
     {
-        var batch = await _storageService.GetPendingTelemetryBatchAsync(batchSize: 100);
-        return batch.Count == 0 ? default : await SendAsync(config, baseUrl, batch);
+        if (!_cloudTakesLateRows)
+        {
+            var oldestFirst = await _storageService.GetPendingTelemetryBatchAsync(MaxBatchRows);
+            return oldestFirst.Count == 0 ? default : await SendAsync(config, baseUrl, oldestFirst, backlog: false);
+        }
+
+        var live = await _storageService.GetLiveTelemetryBatchAsync(MaxBatchRows);
+        var liveStep = default(TelemetryStep);
+        if (live.Count > 0)
+        {
+            liveStep = await SendAsync(config, baseUrl, live, backlog: false);
+            // Not delivered, or the answer just told us to go oldest-first: the next round decides.
+            if (liveStep.BackOff || !_cloudTakesLateRows || string.IsNullOrEmpty(config.ApiKey)) return liveStep;
+        }
+
+        var now = _clock.GetTimestamp();
+        if (now < _nextBacklogAt) return liveStep with { NextBacklogIn = _clock.GetElapsedTime(now, _nextBacklogAt) };
+
+        // While history is paused the cloud would drop the backlog, so it stays on disk and one row
+        // a minute asks whether recording is back (live rows ask too, when there are any).
+        var paused = !string.IsNullOrEmpty(config.HistoryPausedQuota);
+        var rowsPerSecond = _storageService.BackfillRowsPerSecond;
+        var backlog = await _storageService.GetBacklogTelemetryBatchAsync(paused ? 1 : Math.Min(MaxBatchRows, rowsPerSecond));
+        if (backlog.Count == 0) return liveStep;
+
+        var step = await SendAsync(config, baseUrl, backlog, backlog: true);
+        var wait = string.IsNullOrEmpty(config.HistoryPausedQuota) ? TimeSpan.FromSeconds((double)backlog.Count / rowsPerSecond) : PausedBacklogInterval;
+        _nextBacklogAt = now + (long)(wait.TotalSeconds * _clock.TimestampFrequency);
+        return step;
     }
 
-    private async Task<TelemetryStep> SendAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows)
+    /// <summary>
+    /// Sends claimed rows and settles every one of them: delivered, set aside, or back for a retry.
+    /// A request the server refuses as a whole (400, 413) is cut in half and tried again, so one
+    /// bad row is set aside alone instead of taking its neighbours with it.
+    /// </summary>
+    private async Task<TelemetryStep> SendAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows, bool backlog)
     {
         try
         {
-            return await SendPartsAsync(config, baseUrl, rows);
+            return await SendPartsAsync(config, baseUrl, rows, backlog);
         }
         catch
         {
@@ -139,25 +195,24 @@ public class SyncService
         }
     }
 
-    /// <summary>
-    /// Sends claimed rows and settles every one of them: delivered, set aside, or back for a retry.
-    /// A 202 delivers them, except the ones it names as refused. This holds even when the cloud
-    /// paused history (accepted = 0 is expected then; a retry would be dropped the same way).
-    /// A request the server refuses as a whole (400, 413) is cut in half and tried again, so one
-    /// bad row is set aside alone instead of taking its neighbours with it.
-    /// </summary>
-    private async Task<TelemetryStep> SendPartsAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows)
+    private async Task<TelemetryStep> SendPartsAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows, bool backlog)
     {
-        var parts = new Stack<List<QueueTelemetry>>([rows]);
+        var parts = new Stack<List<QueueTelemetry>>(SplitBySize(rows).Reverse());
         while (parts.TryPop(out var part))
         {
-            var outcome = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, part);
+            var lateIds = LateIds(part, backlog);
+            var backlogWaiting = await BacklogWaitsBehindAsync(backlog);
+            var outcome = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, part, lateIds, backlogWaiting);
 
             switch (outcome.Result)
             {
                 case TelemetrySyncResult.Success:
                     _badRequestsInARow = 0;
-                    await SettleDeliveredAsync(config, part, outcome);
+                    if (!await SettleDeliveredAsync(config, part, outcome, backlog, lateIds))
+                    {
+                        await PutBackAsync(part, parts);
+                        return new TelemetryStep(true, false);
+                    }
                     break;
 
                 case TelemetrySyncResult.ClientError when _badRequestsInARow >= MaxBadRowsInARow:
@@ -167,11 +222,16 @@ public class SyncService
                     if (waiting.Count > 1)
                     {
                         List<QueueTelemetry> newest = [waiting[^1]];
-                        var probe = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, newest);
+                        var probeLateIds = LateIds(newest, backlog);
+                        var probe = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, newest, probeLateIds, backlogWaiting);
                         if (probe.Result == TelemetrySyncResult.Success)
                         {
                             _badRequestsInARow = 0;
-                            await SettleDeliveredAsync(config, newest, probe);
+                            if (!await SettleDeliveredAsync(config, newest, probe, backlog, probeLateIds))
+                            {
+                                await PutBackAsync(part, parts);
+                                return new TelemetryStep(true, false);
+                            }
                             parts.Clear();
                             parts.Push(waiting[..^1]);
                             break;
@@ -219,10 +279,19 @@ public class SyncService
         return new TelemetryStep(true, false);
     }
 
-    /// <summary>Settles rows a 202 answered: refused ones are set aside with the reason, the rest leaves the buffer.</summary>
-    private async Task SettleDeliveredAsync(DeviceConfig config, List<QueueTelemetry> part, TelemetrySendOutcome outcome)
+    /// <summary>
+    /// Settles rows a 202 answered: refused ones are set aside with the reason, the rest leaves the
+    /// buffer. Returns false when the rows are backlog and history is paused: the cloud kept nothing
+    /// of them, so they must go back. Live rows are different: their latest value was used, and
+    /// there is no second chance to be current.
+    /// </summary>
+    private async Task<bool> SettleDeliveredAsync(DeviceConfig config, List<QueueTelemetry> part, TelemetrySendOutcome outcome, bool backlog, HashSet<long>? lateIds)
     {
+        _cloudTakesLateRows = outcome.TakesLateRows;
+        _storageService.CloudTakesLateRows = outcome.TakesLateRows;
         await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
+        if (backlog && outcome.HistoryPause != null) return false;
+
         var refused = (outcome.RefusedRows ?? [])
             .Where(e => e.Index >= 0 && e.Index < part.Count)
             .DistinctBy(e => e.Index)
@@ -230,12 +299,55 @@ public class SyncService
             .ToList();
         await _storageService.SetTelemetryAsideAsync(refused);
         await _storageService.CompleteTelemetryBatchAsync(part.Select(r => r.Id));
-        _logger.LogInformation("[Sync] Sent {Count} telemetry records; {Refused} refused by the cloud and set aside.", part.Count - refused.Count, refused.Count);
+        // Only rows the cloud took as current: a late row says nothing about what is current.
+        foreach (var row in part.Where(r => lateIds?.Contains(r.Id) != true))
+        {
+            if (!_newestSent.TryGetValue(row.DataSourceId, out var newest) || row.Timestamp > newest) _newestSent[row.DataSourceId] = row.Timestamp;
+        }
+        _logger.LogInformation("[Sync] Sent {Count} telemetry records ({Late} late); {Refused} refused by the cloud and set aside.", part.Count - refused.Count, lateIds?.Count ?? 0, refused.Count);
+        return true;
     }
 
     /// <summary>Returns the failed part and everything not tried yet to the buffer.</summary>
     private Task PutBackAsync(List<QueueTelemetry> part, Stack<List<QueueTelemetry>> rest) =>
         _storageService.FailTelemetryBatchAsync(part.Concat(rest.SelectMany(p => p)).Select(r => r.Id));
+
+    /// <summary>
+    /// The cloud finds a counter reset by comparing neighbours, so it must not use a live reading
+    /// before the older ones arrived. Asked for every live request, because the backlog can end at any time.
+    /// </summary>
+    private async Task<bool> BacklogWaitsBehindAsync(bool backlog) =>
+        !backlog && _cloudTakesLateRows && await _storageService.HasTelemetryBacklogAsync();
+
+    private HashSet<long>? LateIds(List<QueueTelemetry> rows, bool backlog) => backlog ? rows.Where(IsLate).Select(r => r.Id).ToHashSet() : null;
+
+    /// <summary>
+    /// A newer row of this source went out before this one. Unknown (the edge restarted with a
+    /// backlog) counts as late: a missed alarm check on an old reading is harmless, while an old
+    /// reading taken as current could clear a real alarm.
+    /// </summary>
+    private bool IsLate(QueueTelemetry row) => !_newestSent.TryGetValue(row.DataSourceId, out var newest) || row.Timestamp < newest;
+
+    /// <summary>Keeps each request under the server's 1 MB body limit.</summary>
+    private static IEnumerable<List<QueueTelemetry>> SplitBySize(List<QueueTelemetry> rows)
+    {
+        var part = new List<QueueTelemetry>();
+        var size = 0;
+        foreach (var row in rows)
+        {
+            // 100: the field names, the timestamp and the mark around the row's own text.
+            var rowSize = row.MetricsJson.Length + row.QualitiesJson.Length + row.DataSourceId.Length + 100;
+            if (part.Count > 0 && size + rowSize > MaxRequestBytes)
+            {
+                yield return part;
+                part = [];
+                size = 0;
+            }
+            part.Add(row);
+            size += rowSize;
+        }
+        if (part.Count > 0) yield return part;
+    }
 
     private async Task ApplyHistoryPauseAsync(DeviceConfig config, HistoryPauseNotice? notice)
     {

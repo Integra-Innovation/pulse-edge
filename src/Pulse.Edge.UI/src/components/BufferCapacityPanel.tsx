@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Download, Trash2 } from 'lucide-react';
+import { Download, RotateCw, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/auth';
 import { useConfirm } from '../hooks/useConfirm';
 import type { BufferStatus } from '../types';
@@ -13,7 +13,7 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-type Field = 'maxBufferMb' | 'minFreeDiskMb' | 'memorySeconds';
+type Field = 'maxBufferMb' | 'minFreeDiskMb' | 'memorySeconds' | 'backfillRowsPerSecond';
 type Form = Record<Field, string>;
 
 /** How much outage this machine can hold, the limits behind it, and the readings the cloud refused. */
@@ -48,7 +48,7 @@ export default function BufferCapacityPanel() {
   if (!status) return null;
 
   const { settings } = status;
-  const isManual = settings.maxBufferMb !== null || settings.minFreeDiskMb !== null || settings.memorySeconds !== null;
+  const isManual = Object.values(settings).some((value) => value !== null);
   const usedPercent = Math.min(100, (status.usedBytes / status.maxBytes) * 100);
   const days = status.daysAtCurrentRate;
   const reachesTarget = days !== null && days >= status.maxDays;
@@ -83,7 +83,22 @@ export default function BufferCapacityPanel() {
       maxBufferMb: number(form.maxBufferMb),
       minFreeDiskMb: number(form.minFreeDiskMb),
       memorySeconds: number(form.memorySeconds),
+      backfillRowsPerSecond: number(form.backfillRowsPerSecond),
     });
+  };
+
+  const retryRefused = async () => {
+    setIsBusy(true);
+    setMessage('');
+    try {
+      const response = await fetch('/api/buffer/rejected/retry', { method: 'POST' });
+      if (!response.ok) setMessage(response.status === 409 ? t('buffer.refusedRetryNotYet') : t('buffer.saveFailed'));
+      await load();
+    } catch {
+      setMessage(t('buffer.saveFailed'));
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const deleteRefused = async () => {
@@ -167,13 +182,14 @@ export default function BufferCapacityPanel() {
                 maxBufferMb: settings.maxBufferMb?.toString() ?? '',
                 minFreeDiskMb: settings.minFreeDiskMb?.toString() ?? '',
                 memorySeconds: settings.memorySeconds?.toString() ?? '',
+                backfillRowsPerSecond: settings.backfillRowsPerSecond?.toString() ?? '',
               });
             }}
           >
             {t('buffer.changeLimits')}
           </button>
           {isManual && (
-            <button type="button" className="btn-secondary" disabled={isBusy} onClick={() => void save({ maxBufferMb: null, minFreeDiskMb: null, memorySeconds: null })}>
+            <button type="button" className="btn-secondary" disabled={isBusy} onClick={() => void save({ maxBufferMb: null, minFreeDiskMb: null, memorySeconds: null, backfillRowsPerSecond: null })}>
               {t('buffer.backToAutomatic')}
             </button>
           )}
@@ -186,6 +202,7 @@ export default function BufferCapacityPanel() {
             {field('maxBufferMb', t('buffer.maxLabel'), t('buffer.maxHint'), Math.round(status.maxBytes / MB))}
             {field('minFreeDiskMb', t('buffer.freeLabel'), t('buffer.freeHint'), Math.round(status.minFreeBytes / MB))}
             {field('memorySeconds', t('buffer.memoryLabel'), t('buffer.memoryHint'), status.memorySeconds)}
+            {field('backfillRowsPerSecond', t('buffer.speedLabel'), t('buffer.speedHint'), status.backfillRowsPerSecond)}
           </div>
           <div className="buffer-actions">
             <button type="submit" className="btn-primary" disabled={isBusy}>{t('buffer.save')}</button>
@@ -200,6 +217,7 @@ export default function BufferCapacityPanel() {
         <div className="buffer-refused" data-testid="buffer-refused">
           <span><strong>{t('buffer.refusedTitle', { count: status.rejectedRows })}</strong> {t('buffer.refusedMsg')}</span>
           <a className="btn-secondary" href="/api/buffer/rejected/export" download><Download size={14} /> {t('buffer.refusedExport')}</a>
+          {isAdmin && <button type="button" className="btn-secondary" disabled={isBusy} onClick={() => void retryRefused()}><RotateCw size={14} /> {t('buffer.refusedRetry')}</button>}
           {isAdmin && <button type="button" className="btn-secondary" onClick={() => void deleteRefused()}><Trash2 size={14} /> {t('buffer.refusedDelete')}</button>}
         </div>
       )}

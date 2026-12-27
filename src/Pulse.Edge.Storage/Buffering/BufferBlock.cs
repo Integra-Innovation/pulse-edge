@@ -254,6 +254,13 @@ internal sealed class BufferBlock : IDisposable
         ReadThrough = Math.Max(ReadThrough, AckedThrough);
     }
 
+    /// <summary>A row leaves memory unsent: a later read from disk must find it again.</summary>
+    public void Unload(long rowId)
+    {
+        Loaded.Remove(rowId);
+        ReadThrough = Math.Max(AckedThrough, Math.Min(ReadThrough, rowId - 1));
+    }
+
     public void PersistAck()
     {
         if (AckedThrough == _persistedAck) return;

@@ -825,6 +825,27 @@ public class QueueStorageService
     public Task<List<QueueTelemetry>> GetPendingTelemetryBatchAsync(int batchSize = 50) =>
         Task.Run(() => Buffer.Claim(batchSize));
 
+    /// <summary>Takes rows from the last seconds only, from memory.</summary>
+    public Task<List<QueueTelemetry>> GetLiveTelemetryBatchAsync(int batchSize) => Task.Run(() => Buffer.ClaimLive(batchSize));
+
+    /// <summary>Takes rows that missed the live lane, oldest first, from disk.</summary>
+    public Task<List<QueueTelemetry>> GetBacklogTelemetryBatchAsync(int batchSize) => Task.Run(() => Buffer.ClaimBacklog(batchSize));
+
+    /// <summary>Writes the rows in memory to disk now.</summary>
+    public Task FlushTelemetryAsync() => Task.Run(() => Buffer.Flush());
+
+    /// <summary>True while rows that missed the live lane still wait.</summary>
+    public Task<bool> HasTelemetryBacklogAsync() => Task.Run(() => Buffer.HasBacklog());
+
+    /// <summary>How fast the backlog may be sent, so catching up does not use the whole line.</summary>
+    public int BackfillRowsPerSecond => Buffer.Limits.BackfillRowsPerSecond;
+
+    /// <summary>
+    /// The latest cloud answer said it understands late rows. Only known in the process that
+    /// uploads; in split dev mode the API never sees it.
+    /// </summary>
+    public bool CloudTakesLateRows { get; set; }
+
     /// <summary>Removes rows the cloud took.</summary>
     public Task CompleteTelemetryBatchAsync(IEnumerable<long> ids) => Task.Run(() => Buffer.Complete(ids));
 
@@ -922,6 +943,26 @@ public class QueueStorageService
             if (deleted > 0) ReportRefusedLoss(deleted, now);
         }
         await CompleteTelemetryBatchAsync(refused.Select(r => r.Row.Id));
+    }
+
+    /// <summary>
+    /// Puts refused rows back in the buffer, for use after the cause was fixed in the cloud. Rows
+    /// older than the buffer keeps are left where they are. Each group is in its block file
+    /// before it is deleted here, so a crash in between can only send it twice.
+    /// </summary>
+    public async Task<int> RetryRejectedTelemetryAsync()
+    {
+        var oldest = DateTime.UtcNow - TelemetryBuffer.MaxAge;
+        using var db = new QueueDbContext();
+        var rows = await db.RejectedTelemetry.AsNoTracking().Where(x => x.Timestamp > oldest).OrderBy(x => x.Timestamp).ToListAsync();
+        foreach (var group in rows.Chunk(1_000))
+        {
+            var waiting = group.Select(r => new QueueTelemetry { DataSourceId = r.DataSourceId, Timestamp = r.Timestamp, MetricsJson = r.MetricsJson, QualitiesJson = r.QualitiesJson }).ToList();
+            await Task.Run(() => Buffer.Import(waiting));
+            var ids = group.Select(r => r.Id).ToList();
+            await db.RejectedTelemetry.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync();
+        }
+        return rows.Count;
     }
 
     private readonly object _refusedLossLock = new();
