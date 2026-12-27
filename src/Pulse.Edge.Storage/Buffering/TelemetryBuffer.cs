@@ -22,8 +22,12 @@ public sealed record BufferStatus(
 /// <summary>
 /// The store-and-forward telemetry buffer.
 ///
-///   poller ─> memory (a few seconds) ─> block files on disk ─> oldest file deleted when full
-///                  └───────── sender takes rows from disk first, then from memory
+///   poller ─> recent rows in memory ─(after a few seconds)─> block files on disk ─> oldest file deleted when full
+///                  │ live lane                                    │ backlog lane
+///                  └──────────────────> sender <──────────────────┘
+///
+/// Recent rows stay in memory for sending for LiveWindow, also after they were written to disk.
+/// Older than that they are backlog and are read back from the files.
 ///
 /// While the cloud answers quickly, rows leave from memory and the disk is not written at all.
 /// Rows still waiting after BufferLimits.MemoryTime are written together in one transaction, so a
@@ -40,6 +44,11 @@ public sealed class TelemetryBuffer : IDisposable
     /// <summary>Matches the cloud: its nightly energy repair looks back far enough for 7 days late.</summary>
     public static readonly TimeSpan MaxAge = TimeSpan.FromDays(7);
 
+    /// <summary>
+    /// How long an unsent row counts as live. Long enough that a slow answer or two does not turn
+    /// current readings into backlog.
+    /// </summary>
+    private static readonly TimeSpan LiveWindow = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxBlockAge = TimeSpan.FromHours(1);
     /// <summary>The age rule waits until the clock ran normally this long, so a wrong time does not empty the buffer.</summary>
     private static readonly TimeSpan ClockTrust = TimeSpan.FromHours(1);
@@ -71,7 +80,8 @@ public sealed class TelemetryBuffer : IDisposable
     private string _lostReason = "";
 
     // Guarded by _gate.
-    private readonly List<Row> _memory = [];                               // not on disk yet, oldest first
+    private readonly List<Row> _recent = [];                               // the live lane, oldest first; on disk too once Block is set
+    private int _unwritten;                                                // rows in _recent that are not on disk yet
     private readonly Dictionary<(string, long), Row> _mergeable = [];      // rows a later metric may still join
     private readonly List<Row> _fromDisk = [];                             // read back for sending, oldest first
     private readonly Dictionary<long, Row> _inFlight = [];
@@ -182,11 +192,12 @@ public sealed class TelemetryBuffer : IDisposable
                     Id = ++_nextId, DataSourceId = dataSourceId, TsMs = tsMs, QueuedUtc = _options.UtcNow(),
                     Metrics = [], Qualities = [],
                 };
-                _memory.Add(row);
+                _recent.Add(row);
+                _unwritten++;
                 _mergeable[(dataSourceId, tsMs)] = row;
                 _countedRows++;
                 _lastRow = row;
-                flushNow = _memory.Count == FlushAtRows;
+                flushNow = _unwritten == FlushAtRows;
             }
 
             foreach (var (name, (value, quality)) in metrics)
@@ -208,7 +219,7 @@ public sealed class TelemetryBuffer : IDisposable
         if (flushNow) _timer?.Change(0, 1_000);
     }
 
-    /// <summary>Writes rows straight to disk (rows from the old queue table).</summary>
+    /// <summary>Writes rows straight to disk (rows from the old queue table, refused rows to try again).</summary>
     public void Import(IReadOnlyList<QueueTelemetry> rows)
     {
         if (rows.Count == 0) return;
@@ -221,21 +232,32 @@ public sealed class TelemetryBuffer : IDisposable
     // ── Sending ──────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Takes up to <paramref name="limit"/> rows for sending, oldest first: rows waiting for a
-    /// retry, then the disk, then memory. Each must come back through Complete or Fail.
+    /// Takes up to <paramref name="limit"/> rows for sending, all oldest first: the backlog, and
+    /// the recent rows once there is none. Each must come back through Complete or Fail.
     /// </summary>
-    public List<QueueTelemetry> Claim(int limit)
+    public List<QueueTelemetry> Claim(int limit) => Take(limit, backlog: true, recent: true);
+
+    /// <summary>Takes recent rows only.</summary>
+    public List<QueueTelemetry> ClaimLive(int limit) => Take(limit, backlog: false, recent: true);
+
+    /// <summary>Takes rows older than the live window only: rows waiting for a retry, then the disk.</summary>
+    public List<QueueTelemetry> ClaimBacklog(int limit) => Take(limit, backlog: true, recent: false);
+
+    private List<QueueTelemetry> Take(int limit, bool backlog, bool recent)
     {
         try
         {
             lock (_disk)
             {
-                List<Row> taken;
-                lock (_gate) taken = _fromDisk.Where(r => !r.InFlight).Take(limit).ToList();
-                if (taken.Count == 0) taken = LoadFromDisk(limit);
+                List<Row> taken = [];
+                if (backlog)
+                {
+                    lock (_gate) taken = _fromDisk.Where(r => !r.InFlight).Take(limit).ToList();
+                    if (taken.Count == 0) taken = LoadFromDisk(limit);
+                }
                 lock (_gate)
                 {
-                    if (taken.Count == 0) taken = _memory.Where(r => !r.InFlight).Take(limit).ToList();
+                    if (taken.Count == 0 && recent) taken = _recent.Where(r => !r.InFlight).Take(limit).ToList();
                     foreach (var row in taken)
                     {
                         row.InFlight = true;
@@ -261,7 +283,8 @@ public sealed class TelemetryBuffer : IDisposable
             lock (_gate)
             {
                 var set = delivered.ToHashSet();
-                _memory.RemoveAll(set.Contains);
+                _unwritten -= _recent.RemoveAll(r => r.Block == null && set.Contains(r));
+                _recent.RemoveAll(set.Contains);
                 _fromDisk.RemoveAll(set.Contains);
             }
             foreach (var row in delivered.Where(r => r.Block != null)) row.Block!.Ack(row.BlockRowId);
@@ -280,10 +303,7 @@ public sealed class TelemetryBuffer : IDisposable
                 {
                     row.InFlight = false;
                     row.Retries++;
-                    // Written to disk while it was being sent: from now on it is a disk row.
-                    if (row.Block != null && _blocks.Contains(row.Block) && !_fromDisk.Contains(row)) _fromDisk.Add(row);
                 }
-                _fromDisk.Sort((a, b) => (a.Block!.Seq, a.BlockRowId).CompareTo((b.Block!.Seq, b.BlockRowId)));
             }
         }
     }
@@ -346,6 +366,7 @@ public sealed class TelemetryBuffer : IDisposable
             try
             {
                 WriteMemory(force: false);
+                EndLiveWindow();
                 var now = _options.UtcNow();
                 if ((now - _lastMaintenanceUtc).Duration() >= TimeSpan.FromSeconds(5))
                 {
@@ -380,11 +401,11 @@ public sealed class TelemetryBuffer : IDisposable
         List<Row> rows;
         lock (_gate)
         {
-            if (_memory.Count == 0) return;
-            var waited = _options.UtcNow() - _memory[0].QueuedUtc;
+            rows = _recent.Where(r => r.Block == null).ToList();
+            if (rows.Count == 0) return;
+            var waited = _options.UtcNow() - rows[0].QueuedUtc;
             // Duration(): a clock set backwards must not hold rows in memory.
-            if (!force && waited.Duration() < _limits.MemoryTime && _memory.Count < FlushAtRows) return;
-            rows = [.. _memory];
+            if (!force && waited.Duration() < _limits.MemoryTime && rows.Count < FlushAtRows) return;
             foreach (var row in rows)
             {
                 row.Freeze();
@@ -408,14 +429,28 @@ public sealed class TelemetryBuffer : IDisposable
         {
             for (var i = 0; i < rows.Count; i++)
             {
-                if (!rows[i].InFlight) continue;
-                // Being sent right now: remember where it is on disk, so the answer can settle it.
                 rows[i].Block = block;
                 rows[i].BlockRowId = first + i;
                 block.Loaded.Add(first + i);
             }
-            var written = rows.ToHashSet();
-            _memory.RemoveAll(written.Contains);
+            _unwritten -= rows.Count;
+        }
+    }
+
+    /// <summary>
+    /// Rows that could not be sent within the live window leave memory and become backlog: they
+    /// are on disk already, and the block hands them out again when the backlog lane gets there.
+    /// </summary>
+    private void EndLiveWindow()
+    {
+        lock (_gate)
+        {
+            var now = _options.UtcNow();
+            var excess = _recent.Count - MaxMemoryRows;
+            var ended = _recent.Where((r, i) => r.Block != null && !r.InFlight && (i < excess || (now - r.QueuedUtc).Duration() > LiveWindow)).ToHashSet();
+            if (ended.Count == 0) return;
+            foreach (var row in ended) row.Block!.Unload(row.BlockRowId);
+            _recent.RemoveAll(ended.Contains);
         }
     }
 
@@ -459,12 +494,13 @@ public sealed class TelemetryBuffer : IDisposable
 
         lock (_gate)
         {
-            var excess = _memory.Count - MaxMemoryRows;
+            var excess = _unwritten - MaxMemoryRows;
             if (excess > 0)
             {
-                var dropped = _memory.Where(r => !r.InFlight).Take(excess).ToHashSet();
+                var dropped = _recent.Where(r => r.Block == null && !r.InFlight).Take(excess).ToHashSet();
                 CountLoss(dropped.Count, dropped.Min(r => (long?)r.TsMs) ?? 0, dropped.Max(r => (long?)r.TsMs) ?? 0, "the disk cannot be written");
-                _memory.RemoveAll(dropped.Contains);
+                _recent.RemoveAll(dropped.Contains);
+                _unwritten -= dropped.Count;
             }
         }
 
@@ -557,7 +593,11 @@ public sealed class TelemetryBuffer : IDisposable
     {
         _blocks.Remove(block);
         if (_active == block) _active = null;
-        lock (_gate) _fromDisk.RemoveAll(r => r.Block == block);
+        lock (_gate)
+        {
+            _fromDisk.RemoveAll(r => r.Block == block);
+            _recent.RemoveAll(r => r.Block == block);
+        }
     }
 
     private void SetDamagedAside(BufferBlock block, Exception ex)
@@ -637,6 +677,18 @@ public sealed class TelemetryBuffer : IDisposable
         }
     }
 
+    public BufferLimits Limits => _limits;
+
+    /// <summary>True while rows that missed the live lane still wait, also when they are being sent right now.</summary>
+    public bool HasBacklog()
+    {
+        lock (_disk)
+        {
+            var onDisk = _blocks.Sum(b => b.PendingRows);
+            lock (_gate) return onDisk > _recent.Count(r => r.Block != null);
+        }
+    }
+
     public long PendingRows()
     {
         lock (_disk) return _blocks.Sum(b => b.PendingRows) + MemoryRows();
@@ -655,7 +707,7 @@ public sealed class TelemetryBuffer : IDisposable
             double bytesPerRow;
             lock (_gate)
             {
-                oldest = _fromDisk.Count > 0 ? _fromDisk[0].TsMs : oldest ?? (_memory.Count > 0 ? _memory[0].TsMs : null);
+                oldest = _fromDisk.Count > 0 ? _fromDisk[0].TsMs : oldest ?? (_recent.Count > 0 ? _recent[0].TsMs : null);
                 var elapsed = (_options.UtcNow() - _countingSinceUtc).TotalSeconds;
                 rate = _rowsPerSecond ?? (elapsed >= 5 ? _countedRows / elapsed : 0);
                 // Measured from the files once they hold enough rows; before that, from the last
@@ -683,8 +735,8 @@ public sealed class TelemetryBuffer : IDisposable
             Dictionary<(long, long), Row> tracked;
             lock (_gate)
             {
-                result = _memory.AsEnumerable().Reverse().Take(limit).Select(r => r.ToModel()).ToList();
-                tracked = _fromDisk.Concat(_inFlight.Values).Where(r => r.Block != null).DistinctBy(r => r.Id)
+                result = _recent.Where(r => r.Block == null).Reverse().Take(limit).Select(r => r.ToModel()).ToList();
+                tracked = _fromDisk.Concat(_recent).Concat(_inFlight.Values).Where(r => r.Block != null).DistinctBy(r => r.Id)
                     .ToDictionary(r => (r.Block!.Seq, r.BlockRowId));
             }
             foreach (var block in _blocks.AsEnumerable().Reverse())
@@ -729,7 +781,8 @@ public sealed class TelemetryBuffer : IDisposable
             }
             lock (_gate)
             {
-                _memory.Clear();
+                _recent.Clear();
+                _unwritten = 0;
                 _mergeable.Clear();
                 _fromDisk.Clear();
                 _inFlight.Clear();
@@ -757,7 +810,7 @@ public sealed class TelemetryBuffer : IDisposable
 
     private long MemoryRows()
     {
-        lock (_gate) return _memory.Count;
+        lock (_gate) return _unwritten;
     }
 
     private long UsedBytes() => _blocks.Sum(b => b.SizeBytes);

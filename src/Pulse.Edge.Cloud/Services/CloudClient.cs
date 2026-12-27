@@ -15,6 +15,7 @@ public enum TelemetrySyncResult
 {
     Success,
     TransientError,
+    TimedOut,       // no answer in time: like TransientError, but the next request is smaller
     ClientError,
     TooLarge,       // 413: the request body is over the server's size limit
     Unauthorized
@@ -32,13 +33,16 @@ public sealed record HistoryPauseNotice(string Quota, DateTime? SinceUtc);
 
 /// <summary>
 /// A telemetry upload's result, plus what the answer said: the history-paused notice, the rows
-/// the cloud refused (index in the batch, reason) while taking the rest, and the text of a 400.
+/// the cloud refused (index in the batch, reason) while taking the rest, the text of a 400, and
+/// whether the cloud understands live-first: late rows (<c>historical: true</c>) and the
+/// <c>X-Pulse-Backlog</c> header that keeps its counters in time order.
 /// </summary>
 public sealed record TelemetrySendOutcome(
     TelemetrySyncResult Result,
     HistoryPauseNotice? HistoryPause = null,
     IReadOnlyList<CloudClient.TelemetryResponseError>? RefusedRows = null,
-    string? Error = null);
+    string? Error = null,
+    bool TakesLateRows = false);
 
 public enum OeeSyncResult
 {
@@ -398,6 +402,7 @@ public class CloudClient
     {
         public string DataSource { get; set; } = string.Empty;
         public string? Ts { get; set; }
+        public bool? Historical { get; set; }
         public JsonObject? Metrics { get; set; }
         public JsonObject? Qualities { get; set; }
     }
@@ -413,6 +418,7 @@ public class CloudClient
         public int Accepted { get; set; }
         public int Rejected { get; set; }
         public List<TelemetryResponseError>? Errors { get; set; }
+        public List<string>? Supports { get; set; }
     }
 
     /// <summary>
@@ -466,9 +472,12 @@ public class CloudClient
 
     /// <summary>
     /// Sends a batch of telemetry frames to the cloud (POST /edge/telemetry) and also returns the
-    /// history-paused notice a 202 may carry (contract §5.4).
+    /// history-paused notice a 202 may carry (contract §5.4). Rows whose id is in
+    /// <paramref name="lateIds"/> are marked <c>historical</c>: history only, no alarms.
+    /// <paramref name="backlogWaiting"/> tells the cloud that older rows follow these live ones, so it
+    /// does not compare counters with them yet.
     /// </summary>
-    public async Task<TelemetrySendOutcome> SendTelemetryBatchWithOutcomeAsync(string baseUrl, string deviceId, string apiKey, System.Collections.Generic.List<Pulse.Edge.Storage.Models.QueueTelemetry> batch)
+    public async Task<TelemetrySendOutcome> SendTelemetryBatchWithOutcomeAsync(string baseUrl, string deviceId, string apiKey, System.Collections.Generic.List<Pulse.Edge.Storage.Models.QueueTelemetry> batch, IReadOnlySet<long>? lateIds = null, bool backlogWaiting = false)
     {
         _logger.LogInformation("[Cloud Sync] Uploading {Count} telemetry frame(s) to PULSE Cloud (POST /edge/telemetry)...", batch.Count);
 
@@ -508,6 +517,7 @@ public class CloudClient
             {
                 DataSource = t.DataSourceId,
                 Ts = tsStr,
+                Historical = lateIds?.Contains(t.Id) == true ? true : null,
                 Metrics = metricsObj,
                 Qualities = qualitiesObj
             });
@@ -522,6 +532,8 @@ public class CloudClient
                 Content = JsonContent.Create(payload, options: options)
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+            if (backlogWaiting) request.Headers.Add("X-Pulse-Backlog", "waiting");
 
             var response = await _httpClient.SendAsync(request);
 
@@ -558,7 +570,8 @@ public class CloudClient
                         }
                     }
                 }
-                return new TelemetrySendOutcome(TelemetrySyncResult.Success, historyPause, res?.Errors);
+                return new TelemetrySendOutcome(TelemetrySyncResult.Success, historyPause, res?.Errors,
+                    TakesLateRows: res?.Supports?.Contains("historical") == true && res.Supports.Contains("backlog-header"));
             }
             else if (response.StatusCode == HttpStatusCode.BadRequest) // 400 Bad Request
             {
@@ -582,6 +595,11 @@ public class CloudClient
                 _logger.LogWarning("[Cloud Sync] Telemetry batch failed with status {StatusCode}. Error: {Error}", response.StatusCode, err);
                 return new TelemetrySendOutcome(TelemetrySyncResult.TransientError);
             }
+        }
+        catch (TaskCanceledException)
+        {
+            _logger.LogWarning("[Cloud Sync] Telemetry batch of {Count} rows got no answer in time.", batch.Count);
+            return new TelemetrySendOutcome(TelemetrySyncResult.TimedOut);
         }
         catch (Exception ex)
         {

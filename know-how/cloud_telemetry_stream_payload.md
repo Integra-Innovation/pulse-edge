@@ -88,7 +88,7 @@ The telemetry endpoint accepts a JSON array of telemetry frames. Each frame repr
 ## Store-and-Forward Sync Flow
 
 1. **Local Buffering:** Raw metrics polled from device drivers are merged by data source ID and kept in the local buffer ([telemetry_buffer.md](telemetry_buffer.md)).
-2. **Batch Syncing:** The [SyncService](file:///Users/jirawuth/Projects/pulse-edge/src/Pulse.Edge.Cloud/Services/SyncService.cs) reads up to 100 pending rows, oldest first, and transmits them in a single batch to `/edge/telemetry`.
+2. **Batch Syncing:** The [SyncService](file:///Users/jirawuth/Projects/pulse-edge/src/Pulse.Edge.Cloud/Services/SyncService.cs) sends current rows first and the backlog behind them, up to 500 rows per request (see `telemetry_buffer.md`).
 3. **Completion & Clean-up:**
    - On `202 Accepted` with `rejected = 0`: The edge removes the rows from the buffer.
    - On Partial Rejection: The refused rows are set aside with the reason (Buffer page), the others are removed. On a `400` or `413` the batch is cut in half until the bad row is alone; only that row is set aside.

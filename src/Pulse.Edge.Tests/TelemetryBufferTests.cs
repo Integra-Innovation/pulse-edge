@@ -76,6 +76,58 @@ public sealed class TelemetryBufferTests : IDisposable
     }
 
     [Fact]
+    public void The_live_lane_hands_out_recent_rows_and_the_backlog_lane_the_older_ones()
+    {
+        var buffer = Open();
+        Add(buffer, 100, "OLD");
+        TickAfter(buffer, 6);   // on disk
+        TickAfter(buffer, 31);  // too old for the live lane
+        Add(buffer, 3, "NEW");
+
+        Assert.Equal(["NEW", "NEW", "NEW"], buffer.ClaimLive(500).Select(r => r.DataSourceId));
+        Assert.Empty(buffer.ClaimLive(500));
+        var backlog = buffer.ClaimBacklog(500);
+        Assert.Equal(100, backlog.Count);
+        Assert.All(backlog, r => Assert.Equal("OLD", r.DataSourceId));
+        Assert.Equal(backlog.OrderBy(r => r.Timestamp).Select(r => r.Id), backlog.Select(r => r.Id));
+    }
+
+    [Fact]
+    public void A_row_that_fails_in_the_live_lane_becomes_backlog_and_is_handed_out_once()
+    {
+        var buffer = Open();
+        Add(buffer, 5);
+        buffer.Fail(buffer.ClaimLive(500).Select(r => r.Id));
+        TickAfter(buffer, 6);
+        Assert.Empty(buffer.ClaimBacklog(500)); // still live
+        TickAfter(buffer, 31);
+
+        Assert.Empty(buffer.ClaimLive(500));
+        var backlog = buffer.ClaimBacklog(500);
+        Assert.Equal(5, backlog.Count);
+        Assert.Empty(buffer.ClaimBacklog(500));
+        buffer.Complete(backlog.Select(r => r.Id));
+        Assert.Equal(0, buffer.PendingRows());
+        Assert.Empty(Drain(buffer));
+    }
+
+    [Fact]
+    public void Live_rows_delivered_before_the_backlog_are_not_read_again_from_the_same_file()
+    {
+        var buffer = Open();
+        Add(buffer, 50);
+        TickAfter(buffer, 31);
+        TickAfter(buffer, 1);
+        Add(buffer, 10, "LIVE");
+        TickAfter(buffer, 6);   // the live rows are now in the file too, behind the backlog
+        buffer.Complete(buffer.ClaimLive(500).Select(r => r.Id));
+
+        Assert.Equal(50, buffer.PendingRows());
+        Assert.Equal(50, Drain(buffer, 7).Distinct().Count());
+        Assert.Equal(0, buffer.PendingRows());
+    }
+
+    [Fact]
     public void While_the_cloud_answers_nothing_is_written_to_disk()
     {
         var buffer = Open();

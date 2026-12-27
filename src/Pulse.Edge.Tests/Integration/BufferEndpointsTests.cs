@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Pulse.Edge.Storage;
 using Pulse.Edge.Storage.Models;
 using Pulse.Edge.Storage.Services;
@@ -29,7 +30,8 @@ public sealed class BufferEndpointsTests(PulseEdgeAppFactory factory) : IClassFi
         var client = await AdminAsync();
         var automatic = await JsonAsync(await client.GetAsync("/api/buffer/status"));
 
-        var manual = await JsonAsync(await client.PutAsJsonAsync("/api/buffer/settings", new { maxBufferMb = 300, minFreeDiskMb = 150, memorySeconds = 7 }));
+        var manual = await JsonAsync(await client.PutAsJsonAsync("/api/buffer/settings", new { maxBufferMb = 300, minFreeDiskMb = 150, memorySeconds = 7, backfillRowsPerSecond = 250 }));
+        Assert.Equal(250, manual.GetProperty("backfillRowsPerSecond").GetInt32());
         Assert.Equal(300L * 1024 * 1024, manual.GetProperty("maxBytes").GetInt64());
         Assert.Equal(150L * 1024 * 1024, manual.GetProperty("minFreeBytes").GetInt64());
         Assert.Equal(7, manual.GetProperty("memorySeconds").GetInt32());
@@ -45,6 +47,7 @@ public sealed class BufferEndpointsTests(PulseEdgeAppFactory factory) : IClassFi
     [InlineData("{\"minFreeDiskMb\":0}")]
     [InlineData("{\"memorySeconds\":0}")]
     [InlineData("{\"memorySeconds\":61}")]
+    [InlineData("{\"backfillRowsPerSecond\":9}")]
     public async Task Settings_out_of_range_are_refused(string body)
     {
         var client = await AdminAsync();
@@ -97,5 +100,37 @@ public sealed class BufferEndpointsTests(PulseEdgeAppFactory factory) : IClassFi
 
         Assert.Equal(1, (await JsonAsync(await client.DeleteAsync("/api/buffer/rejected"))).GetProperty("deleted").GetInt32());
         Assert.Equal(0, (await JsonAsync(await client.GetAsync("/api/buffer/rejected"))).GetProperty("total").GetInt32());
+    }
+
+    [Fact]
+    public async Task Refused_rows_go_back_to_the_buffer_only_when_the_cloud_takes_late_rows()
+    {
+        var client = await AdminAsync();
+        var storage = factory.Services.GetRequiredService<QueueStorageService>();
+        await storage.ClearTelemetryAsync();
+        using (var db = new QueueDbContext())
+        {
+            await db.RejectedTelemetry.ExecuteDeleteAsync();
+            foreach (var daysAgo in new[] { 1, 8 })
+                db.RejectedTelemetry.Add(new RejectedTelemetry { DataSourceId = $"D{daysAgo}", Timestamp = DateTime.UtcNow.AddDays(-daysAgo), MetricsJson = "{\"kw\":1}", RejectedAtUtc = DateTime.UtcNow });
+            await db.SaveChangesAsync();
+        }
+        try
+        {
+            storage.CloudTakesLateRows = false;
+            Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync("/api/buffer/rejected/retry", null)).StatusCode);
+
+            storage.CloudTakesLateRows = true;
+            Assert.Equal(1, (await JsonAsync(await client.PostAsync("/api/buffer/rejected/retry", null))).GetProperty("requeued").GetInt32());
+            Assert.Equal("D1", Assert.Single(await storage.GetNewestPendingTelemetryAsync(10)).DataSourceId);
+            // Older than the buffer keeps: it stays in the refused list instead of vanishing.
+            Assert.Equal("D8", (await JsonAsync(await client.GetAsync("/api/buffer/rejected"))).GetProperty("rows")[0].GetProperty("dataSourceId").GetString());
+        }
+        finally
+        {
+            storage.CloudTakesLateRows = false;
+            await storage.ClearTelemetryAsync();
+            await client.DeleteAsync("/api/buffer/rejected");
+        }
     }
 }

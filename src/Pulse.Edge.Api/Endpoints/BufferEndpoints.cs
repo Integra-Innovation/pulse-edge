@@ -38,6 +38,7 @@ public static class BufferEndpoints
                 MaxBufferMb = request.MaxBufferMb,
                 MinFreeDiskMb = request.MinFreeDiskMb,
                 MemorySeconds = request.MemorySeconds,
+                BackfillRowsPerSecond = request.BackfillRowsPerSecond,
             });
             return Results.Ok(await StatusAsync(storage));
         });
@@ -67,6 +68,15 @@ public static class BufferEndpoints
             return Results.File(bytes, "text/csv", $"pulse-edge-refused-{DateTime.UtcNow:yyyyMMdd-HHmm}.csv");
         });
 
+        // POST /api/buffer/rejected/retry - Sends them again as late rows. Admin only.
+        routes.MapPost("/api/buffer/rejected/retry", async ([FromServices] QueueStorageService storage, HttpContext context) =>
+        {
+            if (!context.User.IsInRole("Admin")) return Results.Forbid();
+            // Without the late mark, an old reading would be taken as the current value and could clear an alarm.
+            if (!storage.CloudTakesLateRows) return Results.Conflict(new { error = "The cloud has not confirmed yet that it accepts late readings. Try again when the edge is connected." });
+            return Results.Ok(new { requeued = await storage.RetryRejectedTelemetryAsync() });
+        });
+
         // DELETE /api/buffer/rejected - Admin only
         routes.MapDelete("/api/buffer/rejected", async (HttpContext context) =>
         {
@@ -89,6 +99,7 @@ public static class BufferEndpoints
             status.Limits.MinFreeBytes,
             status.DiskFreeBytes,
             MemorySeconds = (int)status.Limits.MemoryTime.TotalSeconds,
+            status.Limits.BackfillRowsPerSecond,
             status.PendingRows,
             status.MemoryRows,
             status.OldestPendingUtc,
@@ -96,7 +107,7 @@ public static class BufferEndpoints
             DaysAtCurrentRate = status.DaysAtCurrentRate is { } days ? Math.Round(days, 2) : (double?)null,
             MaxDays = (int)TelemetryBuffer.MaxAge.TotalDays,
             RejectedRows = await db.RejectedTelemetry.CountAsync(),
-            Settings = new { settings.MaxBufferMb, settings.MinFreeDiskMb, settings.MemorySeconds },
+            Settings = new { settings.MaxBufferMb, settings.MinFreeDiskMb, settings.MemorySeconds, settings.BackfillRowsPerSecond },
         };
     }
 
@@ -111,7 +122,7 @@ public static class BufferEndpoints
 }
 
 /// <summary>Every field is optional; null = let the edge choose from the machine it runs on.</summary>
-public record BufferSettingsRequest(long? MaxBufferMb, long? MinFreeDiskMb, int? MemorySeconds)
+public record BufferSettingsRequest(long? MaxBufferMb, long? MinFreeDiskMb, int? MemorySeconds, int? BackfillRowsPerSecond)
 {
     private const long MaxMb = 10_000_000; // 10 TB
 
@@ -120,6 +131,7 @@ public record BufferSettingsRequest(long? MaxBufferMb, long? MinFreeDiskMb, int?
         if (MaxBufferMb is < BufferProfiles.MinBufferMb or > MaxMb) return $"The size limit must be between {BufferProfiles.MinBufferMb} MB and {MaxMb} MB.";
         if (MinFreeDiskMb is < 100 or > MaxMb) return $"The free space to keep must be between 100 MB and {MaxMb} MB.";
         if (MemorySeconds is < 1 or > 60) return "The seconds kept in memory must be between 1 and 60.";
+        if (BackfillRowsPerSecond is < 10 or > 50_000) return "The catch-up speed must be between 10 and 50000 rows per second.";
         return null;
     }
 }

@@ -73,6 +73,7 @@ public sealed class AuthorizationMatrixTests(PulseEdgeAppFactory factory) : ICla
 
         ["PUT /api/buffer/settings"] = Access.AdminMutation,
         ["DELETE /api/buffer/rejected"] = Access.AdminMutation,
+        ["POST /api/buffer/rejected/retry"] = Access.AdminMutation,
 
         // --- Admin-only reads (handler IsInRole check) ---
         ["GET /api/users"] = Access.AdminRead,
