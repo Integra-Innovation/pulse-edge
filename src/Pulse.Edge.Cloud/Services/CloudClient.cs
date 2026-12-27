@@ -15,6 +15,7 @@ public enum TelemetrySyncResult
 {
     Success,
     TransientError,
+    TimedOut,       // no answer in time: like TransientError, but the next request is smaller
     ClientError,
     TooLarge,       // 413: the request body is over the server's size limit
     Unauthorized
@@ -594,6 +595,11 @@ public class CloudClient
                 _logger.LogWarning("[Cloud Sync] Telemetry batch failed with status {StatusCode}. Error: {Error}", response.StatusCode, err);
                 return new TelemetrySendOutcome(TelemetrySyncResult.TransientError);
             }
+        }
+        catch (TaskCanceledException)
+        {
+            _logger.LogWarning("[Cloud Sync] Telemetry batch of {Count} rows got no answer in time.", batch.Count);
+            return new TelemetrySendOutcome(TelemetrySyncResult.TimedOut);
         }
         catch (Exception ex)
         {

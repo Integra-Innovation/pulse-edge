@@ -21,12 +21,15 @@ public class SyncService
 
     private const int MaxBatchRows = 500;
     private const int MaxRequestBytes = 900_000;
+    private const int MinRequestBytes = 10_000;
+    private static readonly TimeSpan SlowRequest = TimeSpan.FromSeconds(10); // live rows wait behind it
     private static readonly TimeSpan PausedBacklogInterval = TimeSpan.FromMinutes(1);
 
     // What the latest 202 said, null until the first one after a start.
     private bool? _cloudTakesLateRows;
     private readonly Dictionary<string, DateTime> _newestSent = []; // per source, unmarked rows only
     private long _nextBacklogAt = long.MinValue;
+    private int _requestBytes = MaxRequestBytes; // smaller on a slow line
 
     public SyncService(
         ILogger<SyncService> logger,
@@ -152,7 +155,13 @@ public class SyncService
         // Right after a start it is not known which cloud this is. An older one would count a live
         // reading before the backlog and lose a counter reset, so the backlog asks first.
         if (_cloudTakesLateRows == null && await _storageService.HasTelemetryBacklogAsync())
-            return await SendBacklogAsync(config, baseUrl, default);
+        {
+            var asked = await SendBacklogAsync(config, baseUrl, default);
+            // Refused with 400 says nothing about the cloud, and more bad rows may follow. Live rows
+            // must not wait behind them, so the next live answer tells instead.
+            if (_cloudTakesLateRows == null && _badRequestsInARow > 0) _cloudTakesLateRows = true;
+            return asked;
+        }
 
         var live = await _storageService.GetLiveTelemetryBatchAsync(MaxBatchRows);
         var liveStep = default(TelemetryStep);
@@ -180,7 +189,9 @@ public class SyncService
         if (backlog.Count == 0) return liveStep;
 
         var step = await SendAsync(config, baseUrl, backlog, backlog: true);
-        var wait = string.IsNullOrEmpty(config.HistoryPausedQuota) ? TimeSpan.FromSeconds((double)backlog.Count / rowsPerSecond) : PausedBacklogInterval;
+        // The minute is for an answer that said "paused", not for a failure: after a start, live
+        // rows wait for the first answer.
+        var wait = string.IsNullOrEmpty(config.HistoryPausedQuota) || step.BackOff ? TimeSpan.FromSeconds((double)backlog.Count / rowsPerSecond) : PausedBacklogInterval;
         _nextBacklogAt = now + (long)(wait.TotalSeconds * _clock.TimestampFrequency);
         return step;
     }
@@ -208,11 +219,20 @@ public class SyncService
     private async Task<TelemetryStep> SendPartsAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows, bool backlog)
     {
         var parts = new Stack<List<QueueTelemetry>>(SplitBySize(rows).Reverse());
+        var roundStarted = _clock.GetTimestamp();
         while (parts.TryPop(out var part))
         {
+            // On a slow line the rest of the backlog lets the live rows go first.
+            if (backlog && _clock.GetElapsedTime(roundStarted) > SlowRequest)
+            {
+                await PutBackAsync(part, parts);
+                return new TelemetryStep(true, false);
+            }
             var lateIds = LateIds(part, backlog);
             var backlogWaiting = await BacklogWaitsBehindAsync(backlog);
+            var started = _clock.GetTimestamp();
             var outcome = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, part, lateIds, backlogWaiting);
+            FitRequestToLine(part.Sum(SizeOf), outcome.Result, _clock.GetElapsedTime(started));
 
             switch (outcome.Result)
             {
@@ -280,7 +300,7 @@ public class SyncService
                     await _storageService.SaveDeviceConfigAsync(config);
                     return new TelemetryStep(true, false);
 
-                default: // TransientError
+                default: // TransientError, TimedOut
                     await PutBackAsync(part, parts);
                     _logger.LogWarning("[Sync] Telemetry upload failed with TransientError. Re-queued items for retry.");
                     return new TelemetryStep(true, true);
@@ -336,18 +356,36 @@ public class SyncService
     /// backlog) counts as late: a missed alarm check on an old reading is harmless, while an old
     /// reading taken as current could clear a real alarm.
     /// </summary>
-    private bool IsLate(QueueTelemetry row) => !_newestSent.TryGetValue(row.DataSourceId, out var newest) || row.Timestamp < newest;
+    private bool IsLate(QueueTelemetry row) =>
+        // A source that was refused for days and is sent again has nothing newer, but is not current.
+        _clock.GetUtcNow().UtcDateTime - row.Timestamp > TimeSpan.FromDays(1) ||
+        !_newestSent.TryGetValue(row.DataSourceId, out var newest) || row.Timestamp < newest;
 
-    /// <summary>Keeps each request under the server's 1 MB body limit.</summary>
-    private static IEnumerable<List<QueueTelemetry>> SplitBySize(List<QueueTelemetry> rows)
+    /// <summary>
+    /// Requests that take long are halved: live rows wait behind them, and one that hits the HTTP
+    /// timeout would fail at the same size forever. A full request that was fast doubles it again.
+    /// </summary>
+    private void FitRequestToLine(int size, TelemetrySyncResult result, TimeSpan took)
+    {
+        if (size < MinRequestBytes) return; // slow for another reason than its size
+        if (result == TelemetrySyncResult.TimedOut || (result == TelemetrySyncResult.Success && took > SlowRequest))
+            _requestBytes = Math.Max(MinRequestBytes, Math.Min(_requestBytes, size) / 2);
+        else if (result == TelemetrySyncResult.Success && took < SlowRequest / 4 && size > _requestBytes / 2)
+            _requestBytes = Math.Min(MaxRequestBytes, _requestBytes * 2);
+    }
+
+    // 100: the field names, the timestamp and the mark around the row's own text.
+    private static int SizeOf(QueueTelemetry row) => row.MetricsJson.Length + row.QualitiesJson.Length + row.DataSourceId.Length + 100;
+
+    /// <summary>Keeps each request under the server's 1 MB body limit, and shorter on a slow line.</summary>
+    private IEnumerable<List<QueueTelemetry>> SplitBySize(List<QueueTelemetry> rows)
     {
         var part = new List<QueueTelemetry>();
         var size = 0;
         foreach (var row in rows)
         {
-            // 100: the field names, the timestamp and the mark around the row's own text.
-            var rowSize = row.MetricsJson.Length + row.QualitiesJson.Length + row.DataSourceId.Length + 100;
-            if (part.Count > 0 && size + rowSize > MaxRequestBytes)
+            var rowSize = SizeOf(row);
+            if (part.Count > 0 && size + rowSize > _requestBytes)
             {
                 yield return part;
                 part = [];

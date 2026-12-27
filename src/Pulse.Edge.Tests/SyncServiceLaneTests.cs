@@ -29,17 +29,22 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
     {
         public readonly List<List<Sent>> Requests = [];
         public readonly List<bool> BacklogWaiting = [];
+        public readonly List<int> Bytes = [];
+        public Action<int> OnRequest = _ => { };
         public Func<List<Sent>, (HttpStatusCode, string)> Answer = _ => (HttpStatusCode.Accepted, Late);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var json = await request.Content!.ReadAsStringAsync(cancellationToken);
+            using var body = JsonDocument.Parse(json);
             var rows = body.RootElement.EnumerateArray().Select(f => new Sent(
                 f.GetProperty("dataSource").GetString()!,
                 f.GetProperty("ts").GetDateTime(),
                 f.TryGetProperty("historical", out var h) && h.GetBoolean())).ToList();
             Requests.Add(rows);
             BacklogWaiting.Add(request.Headers.Contains("X-Pulse-Backlog"));
+            Bytes.Add(json.Length);
+            OnRequest(json.Length);
             var (status, text) = Answer(rows);
             return new HttpResponseMessage(status) { Content = new StringContent(text) };
         }
@@ -75,6 +80,7 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
         await StepAsync();
         _cloud.Requests.Clear();
         _cloud.BacklogWaiting.Clear();
+        _cloud.Bytes.Clear();
     }
 
     public async Task DisposeAsync()
@@ -200,6 +206,73 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
         Assert.Equal([5, 1], _cloud.Requests.Select(r => r.Count));
         Assert.All(_cloud.Requests[0], r => Assert.True(r.Historical));
         Assert.False(_cloud.Requests[1][0].Historical);
+    }
+
+    [Fact]
+    public async Task After_a_restart_while_paused_a_failed_request_does_not_hold_live_rows_for_a_minute()
+    {
+        _config.HistoryPausedQuota = "iot";
+        await BacklogAsync(5);
+        await LiveAsync();
+        _sync = Restarted();
+        _cloud.Answer = _ => (HttpStatusCode.ServiceUnavailable, "");
+        Assert.True((await StepAsync()).BackOff);
+
+        _cloud.Answer = _ => (HttpStatusCode.Accepted, LatePaused);
+        _clock.Advance(TimeSpan.FromSeconds(3)); // the loop's pause after a failure
+        await StepAsync();
+        await StepAsync();
+        Assert.False(Assert.Single(_cloud.Requests[^1]).Historical);
+    }
+
+    [Fact]
+    public async Task After_a_restart_live_rows_do_not_wait_behind_refused_ones()
+    {
+        await BacklogAsync(150, "BAD");
+        await LiveAsync();
+        _sync = Restarted();
+        _cloud.Answer = rows => rows.Any(r => r.Source == "BAD") ? (HttpStatusCode.BadRequest, "no") : (HttpStatusCode.Accepted, Late);
+        await StepAsync();
+        await StepAsync();
+        Assert.Contains(_cloud.Requests, rows => rows is [{ Source: "DS1", Historical: false }]);
+    }
+
+    [Fact]
+    public async Task On_a_slow_line_requests_shrink_until_they_are_quick_and_grow_back()
+    {
+        await _storage.SaveBufferSettingsAsync(new BufferSettings { BackfillRowsPerSecond = 500 });
+        await BacklogAsync(3000, metrics: "{\"kw\":\"" + new string('x', 1000) + "\"}");
+        var bytesPerSecond = 4_000; // a full request needs over 100 s
+        _cloud.OnRequest = bytes =>
+        {
+            var took = TimeSpan.FromSeconds((double)bytes / bytesPerSecond);
+            _clock.Advance(took < TimeSpan.FromSeconds(100) ? took : TimeSpan.FromSeconds(100));
+            if (took > TimeSpan.FromSeconds(100)) throw new TaskCanceledException();
+        };
+        for (var i = 0; i < 8; i++) { await StepAsync(); _clock.Advance(TimeSpan.FromSeconds(3)); }
+        Assert.True(_cloud.Bytes[0] > 400_000);
+        Assert.InRange(_cloud.Bytes[^1], 10_000, 45_000);
+        var before = _clock.GetTimestamp();
+        await StepAsync();
+        Assert.True(_clock.GetElapsedTime(before) < TimeSpan.FromSeconds(22)); // how long a live row can wait
+
+        bytesPerSecond = 10_000_000;
+        var slow = _cloud.Bytes.Count;
+        while (await _storage.CountPendingTelemetryAsync() > 0) { await StepAsync(); _clock.Advance(TimeSpan.FromSeconds(3)); }
+        Assert.True(_cloud.Bytes.Skip(slow).Max() > 400_000);
+        var delivered = _cloud.Requests.SelectMany(r => r).Select(r => r.Ts).Distinct().Count();
+        Assert.Equal(3000, delivered);
+    }
+
+    [Fact]
+    public async Task A_reading_older_than_a_day_is_never_sent_as_current()
+    {
+        // The source was refused for days, so nothing newer of it was ever sent.
+        await _storage.SetTelemetryAsideAsync([(new QueueTelemetry { DataSourceId = "GONE", Timestamp = _now.AddDays(-2), MetricsJson = "{\"kw\":1}", QualitiesJson = "{\"kw\":\"Good\"}" }, "unknown data source")]);
+        Assert.Equal(1, await _storage.RetryRejectedTelemetryAsync());
+        await LiveAsync("GONE", secondsAgo: 172_801); // knows the source, with an even older row
+        await StepAsync();
+        Assert.True(_cloud.Requests.SelectMany(r => r).Single(r => r.Ts > _now.AddDays(-2).AddMilliseconds(-1)).Historical);
     }
 
     [Theory]
