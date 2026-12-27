@@ -149,7 +149,7 @@ export default function BufferCapacityPanel() {
         </div>
         <div>
           <span className="buffer-stat-label">{t('buffer.diskFree')}</span>
-          <strong className={status.diskFreeBytes < status.minFreeBytes ? 'is-warn' : ''}>{formatBytes(status.diskFreeBytes)}</strong>
+          <strong className={status.diskFreeBytes !== null && status.diskFreeBytes < status.minFreeBytes ? 'is-warn' : ''}>{status.diskFreeBytes === null ? '—' : formatBytes(status.diskFreeBytes)}</strong>
           <small>{t('buffer.keepsFree', { size: formatBytes(status.minFreeBytes) })}</small>
         </div>
       </div>

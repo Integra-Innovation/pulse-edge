@@ -22,10 +22,19 @@ public class QueueStorageService
         {
             var dataDirectory = QueueDbContext.ResolveDataDirectory();
             var databasePath = Path.Combine(dataDirectory, "edge.db");
-            return TelemetryBuffer.ForDirectory(Path.Combine(dataDirectory, "buffer"), () => new TelemetryBuffer.Options
+            return TelemetryBuffer.ForDirectory(Path.Combine(dataDirectory, "buffer"), () =>
             {
-                LoadLimits = used => LoadBufferLimits(databasePath, dataDirectory, used),
-                Notify = notice => WriteBufferNotice(databasePath, notice),
+                MachineInfo? lastKnown = null; // one failed disk check must not change the limits
+                return new TelemetryBuffer.Options
+                {
+                    LoadLimits = used =>
+                    {
+                        var machine = MachineInfo.Read(dataDirectory);
+                        if (machine.DiskFreeBytes != null) lastKnown = machine;
+                        return LoadBufferLimits(databasePath, lastKnown ?? machine, used);
+                    },
+                    Notify = notice => WriteBufferNotice(databasePath, notice),
+                };
             });
         }
     }
@@ -517,9 +526,8 @@ public class QueueStorageService
         }
         catch {}
 
-        await EnsureBufferTablesAsync(db);
         await EnsureTelemetrySchemaAsync(db);
-        if (await db.QueueTelemetry.AnyAsync()) await MoveOldQueueAsync(db, Buffer);
+        await PrepareBufferAsync(Path.Combine(QueueDbContext.ResolveDataDirectory(), "edge.db"), Buffer, TimeSpan.FromMinutes(1));
 
         // Safety check: reset sending status for any items stuck in-flight due to an abrupt
         // shutdown/crash. This must run at most ONCE per process lifetime, not once per
@@ -854,7 +862,7 @@ public class QueueStorageService
         await Task.Run(() => Buffer.ReloadLimits());
     }
 
-    private static BufferLimits LoadBufferLimits(string databasePath, string dataDirectory, long usedBytes)
+    private static BufferLimits LoadBufferLimits(string databasePath, MachineInfo machine, long usedBytes)
     {
         BufferSettings? settings = null;
         try
@@ -866,7 +874,7 @@ public class QueueStorageService
         {
             // First start: the table does not exist yet. Automatic limits until the next reload.
         }
-        return BufferProfiles.Resolve(settings ?? new BufferSettings(), MachineInfo.Read(dataDirectory), usedBytes);
+        return BufferProfiles.Resolve(settings ?? new BufferSettings(), machine, usedBytes);
     }
 
     private static void WriteBufferNotice(string databasePath, BufferNotice notice)
@@ -909,29 +917,86 @@ public class QueueStorageService
                 RejectedAtUtc = now,
             }));
             await db.SaveChangesAsync();
-            await db.Database.ExecuteSqlAsync(
+            var deleted = await db.Database.ExecuteSqlAsync(
                 $"DELETE FROM RejectedTelemetry WHERE Id <= (SELECT MAX(Id) FROM RejectedTelemetry) - {MaxRejectedRows}");
+            if (deleted > 0) ReportRefusedLoss(deleted, now);
         }
         await CompleteTelemetryBatchAsync(refused.Select(r => r.Row.Id));
+    }
+
+    private readonly object _refusedLossLock = new();
+    private long _refusedLoss;
+    private DateTime _refusedLossReportedUtc;
+
+    private void ReportRefusedLoss(int rows, DateTime now)
+    {
+        long total;
+        lock (_refusedLossLock)
+        {
+            _refusedLoss += rows;
+            if (now - _refusedLossReportedUtc < TimeSpan.FromMinutes(15)) return;
+            (total, _refusedLoss, _refusedLossReportedUtc) = (_refusedLoss, 0, now);
+        }
+        Buffer.Report(new BufferNotice("Critical", "BUFFER_DATA_LOSS",
+            $"{total:N0} reading(s) the cloud refused were deleted, because only the newest {MaxRejectedRows:N0} are kept.",
+            "Look at the reasons on the Buffer page and correct the cause."));
     }
 
     // ── Upgrade from the QueueTelemetry table ────────────────────────────────
 
     /// <summary>
+    /// Makes the buffer's tables in edge.db and moves the old queue. A full disk must not stop
+    /// the edge from starting: polling and the web page are what the operator needs to fix it. The old
+    /// rows stay safe in their table, and the work is tried again in the background until it is done.
+    /// Returns the background work, or null when everything was done at once.
+    /// </summary>
+    public static async Task<Task?> PrepareBufferAsync(string databasePath, TelemetryBuffer buffer, TimeSpan retryEvery, CancellationToken cancellationToken = default)
+    {
+        var written = new HashSet<long>();
+        if (await TryAsync()) return null;
+        return Task.Run(async () =>
+        {
+            do { await Task.Delay(retryEvery, cancellationToken); }
+            while (!await TryAsync());
+        }, cancellationToken);
+
+        async Task<bool> TryAsync()
+        {
+            try
+            {
+                using var db = new QueueDbContext(databasePath);
+                await EnsureBufferTablesAsync(db);
+                await MoveOldQueueAsync(db, buffer, written);
+                return true;
+            }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or DbUpdateException or IOException or UnauthorizedAccessException)
+            {
+                buffer.Report(new BufferNotice("Error", "BUFFER_UPGRADE_WAITING",
+                    "Readings left by the previous version could not be moved to the new buffer. They are safe and will be moved when the disk can be written.", ex.Message));
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
     /// Moves rows an older version left in edge.db into the block files, oldest first. Each group
     /// is on disk in its block before it is deleted here; after a crash in between, that group is
-    /// sent twice, which the cloud treats as the same readings.
+    /// sent twice, which the cloud treats as the same readings. <paramref name="written"/>
+    /// remembers a group whose delete failed, so a retry does not write it to the full disk again.
     /// </summary>
-    public static async Task<int> MoveOldQueueAsync(QueueDbContext db, TelemetryBuffer buffer)
+    public static async Task<int> MoveOldQueueAsync(QueueDbContext db, TelemetryBuffer buffer, HashSet<long>? written = null)
     {
+        written ??= [];
         var moved = 0;
         while (true)
         {
             var rows = await db.QueueTelemetry.AsNoTracking().OrderBy(x => x.Timestamp).ThenBy(x => x.Id).Take(1_000).ToListAsync();
             if (rows.Count == 0) return moved;
-            buffer.Import(rows);
             var ids = rows.Select(r => r.Id).ToList();
+            buffer.Import(rows.Where(r => !written.Contains(r.Id)).ToList());
+            written.UnionWith(ids);
             await db.QueueTelemetry.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync();
+            written.Clear();
             moved += rows.Count;
         }
     }

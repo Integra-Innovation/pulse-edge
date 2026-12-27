@@ -20,7 +20,8 @@ public sealed class TelemetryBufferTests : IDisposable
     private readonly List<BufferNotice> _notices = [];
     private readonly List<TelemetryBuffer> _open = [];
     private DateTime _now = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
-    private long _diskFree = 100 * BufferProfiles.Gb;
+    private TimeSpan _clockError; // how far the clock is from real time
+    private long? _diskFree = 100 * BufferProfiles.Gb;
     private BufferLimits _limits = new(BufferProfile.Small, 4 * BufferProfiles.Gb, BufferProfiles.Gb, TimeSpan.FromSeconds(5), 500);
 
     public void Dispose()
@@ -37,6 +38,7 @@ public sealed class TelemetryBufferTests : IDisposable
             Notify = _notices.Add,
             DiskFreeBytes = () => _diskFree,
             UtcNow = () => _now,
+            Uptime = () => _now - _clockError - new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
             RunTimer = false,
         });
         _open.Add(buffer);
@@ -241,23 +243,112 @@ public sealed class TelemetryBufferTests : IDisposable
         Assert.True(left[0] > start.AddSeconds(1));
     }
 
-    [Fact]
-    public void A_nearly_full_disk_frees_old_files_but_never_the_one_being_written()
+    /// <summary>Fills the buffer with 20 KB rows.</summary>
+    private TelemetryBuffer OpenWithMegabytes(int megabytes)
     {
-        _limits = _limits with { MaxBytes = 512 * BufferProfiles.Mb };
         var buffer = Open();
-        for (var i = 0; i < 12; i++)
+        for (var i = 0; i < megabytes / 10; i++)
         {
-            Add(buffer, 500, padding: 1_000);
+            Add(buffer, 500, padding: 10_000);
             buffer.Tick();
         }
-        Assert.True(Files().Length > 1);
+        return buffer;
+    }
 
-        _diskFree = _limits.MinFreeBytes - 1;
+    [Fact]
+    public void A_nearly_full_disk_takes_back_only_what_the_reserve_needs()
+    {
+        var buffer = OpenWithMegabytes(100);
+        var used = buffer.Status().UsedBytes;
+        _diskFree = _limits.MinFreeBytes - 20 * BufferProfiles.Mb;
         TickAfter(buffer, 10);
-        Assert.Single(Files());
-        Assert.True(buffer.PendingRows() > 0);
+
+        var status = buffer.Status();
+        Assert.InRange(used - status.UsedBytes, 20 * BufferProfiles.Mb, 20 * BufferProfiles.Mb + 2 * _limits.BlockBytes);
         Assert.Contains(_notices, n => n.Code == "BUFFER_DATA_LOSS" && n.Message.Contains("almost full", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_disk_filled_by_something_else_or_not_readable_does_not_cost_the_stored_minimum()
+    {
+        var buffer = OpenWithMegabytes(40);
+        Assert.True(Files().Length > 1);
+        foreach (var free in new long?[] { 0, null })
+        {
+            _diskFree = free;
+            TickAfter(buffer, 10);
+            Assert.Equal(2_000, buffer.PendingRows());
+            Assert.Equal(free, buffer.Status().DiskFreeBytes);
+        }
+    }
+
+    [Fact]
+    public void The_days_are_counted_from_the_space_the_disk_really_leaves()
+    {
+        var buffer = OpenWithMegabytes(10);
+        var roomy = buffer.Status();
+        _diskFree = _limits.MinFreeBytes + 190 * BufferProfiles.Mb;
+        var tight = buffer.Status();
+        Assert.Equal(_limits.MaxBytes, roomy.UsableBytes);
+        Assert.Equal(tight.UsedBytes + 190 * BufferProfiles.Mb, tight.UsableBytes);
+        Assert.Equal(roomy.DaysAtCurrentRate!.Value * tight.UsableBytes / roomy.UsableBytes, tight.DaysAtCurrentRate!.Value, 3);
+    }
+
+    [Fact]
+    public void A_clock_that_jumps_ahead_does_not_empty_the_buffer()
+    {
+        var buffer = Open();
+        Add(buffer, 10);
+        TickAfter(buffer, 7_200);
+        buffer.Tick();
+        _now = _now.AddDays(400);
+        _clockError = TimeSpan.FromDays(400);
+        TickAfter(buffer, 10);
+        Assert.Equal(10, buffer.PendingRows());
+
+        _now = _now.AddDays(-400); // set right again
+        _clockError = TimeSpan.Zero;
+        TickAfter(buffer, 7_200);
+        Assert.Equal(10, buffer.PendingRows());
+    }
+
+    [Fact]
+    public void A_file_number_is_not_used_twice()
+    {
+        var buffer = Open();
+        Add(buffer, 1);
+        buffer.Flush();
+        var first = Files().Single();
+        buffer.Clear();
+        Add(buffer, 1);
+        buffer.Flush();
+        Assert.True(string.CompareOrdinal(Files().Single(), first) > 0);
+    }
+
+    [Fact]
+    public async Task Old_rows_that_cannot_be_moved_wait_in_their_table_and_move_later()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"pulse-edge-old-queue-{Guid.NewGuid():N}", "edge.db");
+        await using (var db = new QueueDbContext(path))
+        {
+            await db.Database.EnsureCreatedAsync();
+            for (var i = 0; i < 1_500; i++) db.QueueTelemetry.Add(new QueueTelemetry { DataSourceId = "OLD", Timestamp = _now.AddSeconds(-i) });
+            await db.SaveChangesAsync();
+        }
+        File.WriteAllText(_dir, "a file where the directory should be"); // stands for a disk that cannot be written
+
+        var buffer = Open();
+        var background = await QueueStorageService.PrepareBufferAsync(path, buffer, TimeSpan.FromMilliseconds(20));
+        Assert.NotNull(background);
+        Assert.Contains(_notices, n => n.Code == "BUFFER_UPGRADE_WAITING");
+        await using (var db = new QueueDbContext(path)) Assert.Equal(1_500, await db.QueueTelemetry.CountAsync());
+
+        File.Delete(_dir);
+        await background.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1_500, Drain(buffer).Count);
+        await using (var db = new QueueDbContext(path)) Assert.Equal(0, await db.QueueTelemetry.CountAsync());
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(Path.GetDirectoryName(path)!, recursive: true);
     }
 
     [Fact]
@@ -385,11 +476,14 @@ public sealed class TelemetryBufferTests : IDisposable
         var limits = BufferProfiles.Resolve(new BufferSettings(), machine, 0);
         Assert.Equal(profile, limits.Profile);
         Assert.Equal(expectedMb, limits.MaxBytes / BufferProfiles.Mb);
-        Assert.Equal(profile == BufferProfile.Small ? 5 : 1, limits.MemoryTime.TotalSeconds);
+        Assert.Equal(profile == BufferProfile.Small ? 5 : 3, limits.MemoryTime.TotalSeconds);
 
         // The automatic limit must not shrink because the buffer itself used the space.
         var half = limits.MaxBytes / 2;
         if (freeGb > 0) Assert.Equal(limits.MaxBytes, BufferProfiles.Resolve(new BufferSettings(), machine with { DiskFreeBytes = machine.DiskFreeBytes - half }, half).MaxBytes);
+
+        // An unknown disk is neither full nor endless.
+        Assert.Equal(1_024, BufferProfiles.Resolve(new BufferSettings(), machine with { DiskTotalBytes = null, DiskFreeBytes = null }, 0).MaxBytes / BufferProfiles.Mb);
 
         var manual = BufferProfiles.Resolve(new BufferSettings { MaxBufferMb = 500, MinFreeDiskMb = 200, MemorySeconds = 3 }, machine, 0);
         Assert.Equal((500 * BufferProfiles.Mb, 200 * BufferProfiles.Mb, 3d), (manual.MaxBytes, manual.MinFreeBytes, manual.MemoryTime.TotalSeconds));

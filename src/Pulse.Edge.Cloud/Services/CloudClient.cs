@@ -16,6 +16,7 @@ public enum TelemetrySyncResult
     Success,
     TransientError,
     ClientError,
+    TooLarge,       // 413: the request body is over the server's size limit
     Unauthorized
 }
 
@@ -564,6 +565,11 @@ public class CloudClient
                 var err = await response.Content.ReadAsStringAsync();
                 _logger.LogError("[Cloud Sync] Telemetry batch rejected with 400 Bad Request. Error: {Error}", err);
                 return new TelemetrySendOutcome(TelemetrySyncResult.ClientError, Error: err);
+            }
+            else if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge) // 413
+            {
+                _logger.LogWarning("[Cloud Sync] Telemetry batch of {Count} rows is too large for the server (413).", batch.Count);
+                return new TelemetrySendOutcome(TelemetrySyncResult.TooLarge, Error: "The row is larger than the server accepts (413).");
             }
             else if (response.StatusCode == HttpStatusCode.Unauthorized) // 401 Unauthorized
             {

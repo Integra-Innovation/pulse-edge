@@ -11,7 +11,8 @@ public sealed record BufferNotice(string Level, string Code, string Message, str
 public sealed record BufferStatus(
     BufferLimits Limits,
     long UsedBytes,
-    long DiskFreeBytes,
+    long UsableBytes,
+    long? DiskFreeBytes,
     long PendingRows,
     long MemoryRows,
     DateTime? OldestPendingUtc,
@@ -40,6 +41,8 @@ public sealed class TelemetryBuffer : IDisposable
     public static readonly TimeSpan MaxAge = TimeSpan.FromDays(7);
 
     private static readonly TimeSpan MaxBlockAge = TimeSpan.FromHours(1);
+    /// <summary>The age rule waits until the clock ran normally this long, so a wrong time does not empty the buffer.</summary>
+    private static readonly TimeSpan ClockTrust = TimeSpan.FromHours(1);
     private static readonly TimeSpan LossNoticeInterval = TimeSpan.FromMinutes(15);
     private const int FlushAtRows = 5_000;
     private const int MaxMemoryRows = 20_000;
@@ -57,6 +60,8 @@ public sealed class TelemetryBuffer : IDisposable
     private readonly List<BufferBlock> _blocks = []; // oldest first
     private BufferBlock? _active;
     private DateTime _lastMaintenanceUtc = DateTime.MinValue;
+    private TimeSpan _clockOffset;
+    private TimeSpan _clockSteadySince;
     private DateTime _lastLimitsUtc = DateTime.MinValue;
     private DateTime _lastLossNoticeUtc = DateTime.MinValue;
     private DateTime _lastWriteFailureNoticeUtc = DateTime.MinValue;
@@ -83,8 +88,10 @@ public sealed class TelemetryBuffer : IDisposable
         /// <summary>Works out the limits; gets the bytes the buffer uses now.</summary>
         public required Func<long, BufferLimits> LoadLimits { get; init; }
         public Action<BufferNotice> Notify { get; init; } = _ => { };
-        public Func<long>? DiskFreeBytes { get; init; }
+        public Func<long?>? DiskFreeBytes { get; init; }
         public Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
+        /// <summary>Time that only runs forward, whatever happens to the clock.</summary>
+        public Func<TimeSpan> Uptime { get; init; } = () => TimeSpan.FromMilliseconds(Environment.TickCount64);
         /// <summary>False in tests, which call <see cref="Tick"/> themselves.</summary>
         public bool RunTimer { get; init; } = true;
     }
@@ -131,6 +138,8 @@ public sealed class TelemetryBuffer : IDisposable
         _directory = Path.GetFullPath(directory);
         _options = options;
         _countingSinceUtc = options.UtcNow();
+        _clockSteadySince = options.Uptime();
+        _clockOffset = _countingSinceUtc - DateTime.UnixEpoch - _clockSteadySince;
         lock (_disk)
         {
             Rescan();
@@ -417,7 +426,7 @@ public sealed class TelemetryBuffer : IDisposable
             if (_active != null && (_active.SizeBytes >= _limits.BlockBytes || BlockAge(_active) >= MaxBlockAge)) _active = null;
             if (_active == null)
             {
-                _active = BufferBlock.Create(_directory, (_blocks.Count == 0 ? 0 : _blocks[^1].Seq) + 1);
+                _active = BufferBlock.Create(_directory, NextSeq());
                 _blocks.Add(_active);
             }
             try
@@ -436,6 +445,12 @@ public sealed class TelemetryBuffer : IDisposable
             if (attempt > 2) throw new IOException("Could not start a new telemetry buffer file.");
         }
     }
+
+    /// <summary>
+    /// File numbers rise with time, so a number is not used again after the directory was empty.
+    /// The other process of split mode may still remember a deleted file by its number.
+    /// </summary>
+    private long NextSeq() => Math.Max(_blocks.Count == 0 ? 0 : _blocks[^1].Seq + 1, ToMs(_options.UtcNow()) / 1_000);
 
     private void WriteFailed(Exception ex)
     {
@@ -476,7 +491,7 @@ public sealed class TelemetryBuffer : IDisposable
         RemoveDeliveredBlocks();
 
         var oldestAllowed = ToMs(now - MaxAge);
-        while (_blocks.Count > 0 && _blocks[0].Rows > 0 && _blocks[0].MaxTsMs < oldestAllowed) Drop(_blocks[0], "it was older than 7 days");
+        while (ClockIsSteady(now) && _blocks.Count > 0 && _blocks[0].Rows > 0 && _blocks[0].MaxTsMs < oldestAllowed) Drop(_blocks[0], "it was older than 7 days");
         EnforceSize();
         MeasureRate(now);
         SendLossNotice(now);
@@ -489,14 +504,26 @@ public sealed class TelemetryBuffer : IDisposable
 
     private void EnforceSize()
     {
-        // The file being written is never dropped: with nothing older left, a disk filled by
-        // something else cannot be fixed by deleting the newest readings.
-        while (_blocks.Count > 0 && _blocks[0] != _active)
+        // The file being written is never dropped. A disk that is full although the buffer is at
+        // its minimum is handled when a write fails.
+        var used = UsedBytes();
+        var usable = _limits.UsableBytes(used, DiskFree());
+        var reason = usable < _limits.MaxBytes ? "the disk is almost full" : "the buffer reached its size limit";
+        while (used > usable && _blocks.Count > 0 && _blocks[0] != _active)
         {
-            if (UsedBytes() > _limits.MaxBytes) Drop(_blocks[0], "the buffer reached its size limit");
-            else if (DiskFree() < _limits.MinFreeBytes) Drop(_blocks[0], "the disk is almost full");
-            else break;
+            Drop(_blocks[0], reason);
+            used = UsedBytes();
         }
+    }
+
+    /// <summary>False for a while after a start or a clock change (no battery clock, wrong time set by hand).</summary>
+    private bool ClockIsSteady(DateTime now)
+    {
+        var uptime = _options.Uptime();
+        var offset = now - DateTime.UnixEpoch - uptime;
+        if ((offset - _clockOffset).Duration() > TimeSpan.FromMinutes(5)) _clockSteadySince = uptime;
+        _clockOffset = offset;
+        return uptime - _clockSteadySince >= ClockTrust;
     }
 
     private void Drop(BufferBlock block, string reason)
@@ -620,6 +647,8 @@ public sealed class TelemetryBuffer : IDisposable
         lock (_disk)
         {
             var used = UsedBytes();
+            var diskFree = DiskFree();
+            var usable = _limits.UsableBytes(used, diskFree);
             var stored = _blocks.Sum(b => b.Rows);
             long? oldest = _blocks.Where(b => b.PendingRows > 0).Select(b => (long?)b.MinTsMs).FirstOrDefault();
             double rate;
@@ -637,11 +666,11 @@ public sealed class TelemetryBuffer : IDisposable
             }
             var bytesPerDay = rate * bytesPerRow * 86_400;
             return new BufferStatus(
-                _limits, used, DiskFree(),
+                _limits, used, usable, diskFree,
                 _blocks.Sum(b => b.PendingRows) + MemoryRows(), MemoryRows(),
                 oldest is { } ms ? FromMs(ms) : null,
                 rate,
-                bytesPerDay > 0 ? _limits.MaxBytes / bytesPerDay : null);
+                bytesPerDay > 0 ? usable / bytesPerDay : null);
         }
     }
 
@@ -669,7 +698,8 @@ public sealed class TelemetryBuffer : IDisposable
                         result.Add(new QueueTelemetry
                         {
                             // Only a label for the page: unique and stable while the row waits.
-                            Id = block.Seq * 10_000_000 + stored.RowId,
+                            // Below 2^53, the largest whole number JavaScript keeps exactly.
+                            Id = block.Seq % 100_000_000 * 10_000_000 + stored.RowId,
                             DataSourceId = stored.DataSourceId, Timestamp = FromMs(stored.TsMs),
                             MetricsJson = stored.Metrics, QualitiesJson = stored.Qualities,
                             RetryCount = row?.Retries ?? 0, IsSending = row?.InFlight ?? false,
@@ -732,7 +762,7 @@ public sealed class TelemetryBuffer : IDisposable
 
     private long UsedBytes() => _blocks.Sum(b => b.SizeBytes);
 
-    private long DiskFree()
+    private long? DiskFree()
     {
         if (_options.DiskFreeBytes != null) return _options.DiskFreeBytes();
         return MachineInfo.Read(Directory.Exists(_directory) ? _directory : Path.GetDirectoryName(_directory)!).DiskFreeBytes;
@@ -774,6 +804,13 @@ public sealed class TelemetryBuffer : IDisposable
         _lostRows = 0;
         _lostFromMs = long.MaxValue;
         _lostToMs = long.MinValue;
+    }
+
+    /// <summary>Tells the operator about something the storage service found.</summary>
+    public void Report(BufferNotice notice)
+    {
+        _notices.Enqueue(notice);
+        SendNotices();
     }
 
     private void SendNotices()

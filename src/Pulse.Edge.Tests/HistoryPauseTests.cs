@@ -331,6 +331,48 @@ public class SyncServiceHistoryPauseTests
         }
     }
 
+    [Fact]
+    public async Task Endless_400_answers_keep_the_backlog_instead_of_setting_it_aside()
+    {
+        var (storage, config, ds) = await Arrange();
+        try
+        {
+            for (var i = 0; i < 300; i++) await storage.EnqueueTelemetryAsync(ds, T0.AddSeconds(10 + i), "kw", i, "Good");
+            var service = Service(storage, HttpStatusCode.BadRequest, "<html>proxy</html>");
+            for (var i = 0; i < 5; i++) await service.SyncTelemetryOnceAsync(config, "http://localhost:3000");
+
+            Assert.Equal(3, (await Refused(ds)).Count);
+            Assert.Equal(299, (await Rows(ds)).Count);
+            Assert.True((await service.SyncTelemetryOnceAsync(config, "http://localhost:3000")).BackOff);
+        }
+        finally
+        {
+            using (var db = new QueueDbContext()) await db.RejectedTelemetry.ExecuteDeleteAsync();
+            await Cleanup(storage, ds);
+        }
+    }
+
+    [Fact]
+    public async Task A_failure_while_settling_leaves_the_rows_ready_to_be_sent_again()
+    {
+        var (storage, config, ds) = await Arrange();
+        using var db = new QueueDbContext();
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE RejectedTelemetry RENAME TO RejectedTelemetryAway");
+        try
+        {
+            const string oneRefused = "{\"accepted\":1,\"rejected\":1,\"errors\":[{\"index\":0,\"reason\":\"no\"}]}";
+            await Assert.ThrowsAnyAsync<Exception>(() => Service(storage, HttpStatusCode.Accepted, oneRefused).SyncTelemetryOnceAsync(config, "http://localhost:3000"));
+            var rows = await Rows(ds);
+            Assert.Equal(2, rows.Count);
+            Assert.All(rows, r => Assert.False(r.IsSending));
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE RejectedTelemetryAway RENAME TO RejectedTelemetry");
+            await Cleanup(storage, ds);
+        }
+    }
+
     private static async Task<List<RejectedTelemetry>> Refused(string ds)
     {
         using var db = new QueueDbContext();

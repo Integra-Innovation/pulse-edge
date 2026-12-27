@@ -115,7 +115,7 @@ export interface BufferStatus {
   usedBytes: number;
   maxBytes: number;
   minFreeBytes: number;
-  diskFreeBytes: number;
+  diskFreeBytes: number | null; // null = the system could not tell
   memorySeconds: number;
   pendingRows: number;
   memoryRows: number;

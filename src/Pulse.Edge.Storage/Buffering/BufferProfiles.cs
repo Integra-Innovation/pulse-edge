@@ -5,21 +5,20 @@ namespace Pulse.Edge.Storage.Buffering;
 
 public enum BufferProfile { Small, Standard, Server }
 
-/// <summary>What the automatic profile is chosen from.</summary>
-public sealed record MachineInfo(long RamBytes, int CpuCount, bool IsArm, long DiskTotalBytes, long DiskFreeBytes)
+/// <summary>What the automatic profile is chosen from. Null disk numbers = the system could not tell, for example on a network path.</summary>
+public sealed record MachineInfo(long RamBytes, int CpuCount, bool IsArm, long? DiskTotalBytes, long? DiskFreeBytes)
 {
     public static MachineInfo Read(string directory)
     {
-        long total = 0, free = 0;
+        long? total = null, free = null;
         try
         {
             var drive = new DriveInfo(Path.GetFullPath(directory));
-            total = drive.TotalSize;
-            free = drive.AvailableFreeSpace;
+            (total, free) = (drive.TotalSize, drive.AvailableFreeSpace);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            // An unreadable drive reads as a small, full one: the most careful assumption.
+            // Unknown is not "full": treating it as full would delete waiting readings.
         }
 
         return new MachineInfo(
@@ -44,6 +43,15 @@ public sealed record BufferLimits(
     /// this is also the smallest amount it can drop: about 0.4 % of the limit.
     /// </summary>
     public long BlockBytes => Math.Clamp(MaxBytes / 256, 2 * BufferProfiles.Mb, 64 * BufferProfiles.Mb);
+
+    /// <summary>
+    /// What the buffer may really use now: the size limit, or less when the disk has no room for
+    /// it beside the reserve. Never under the guaranteed minimum, so a disk that something else
+    /// filled does not cost the readings that are already stored.
+    /// </summary>
+    public long UsableBytes(long usedBytes, long? diskFreeBytes) =>
+        diskFreeBytes is not { } free ? MaxBytes
+            : Math.Min(MaxBytes, Math.Max(BufferProfiles.MinBufferMb * BufferProfiles.Mb, usedBytes + free - MinFreeBytes));
 }
 
 public static class BufferProfiles
@@ -75,15 +83,18 @@ public static class BufferProfiles
         var (cap, minFree, memorySeconds, rate) = profile switch
         {
             BufferProfile.Small => (4 * Gb, 1 * Gb, 5, 500),
-            BufferProfile.Server => (100 * Gb, 10 * Gb, 1, 5_000),
-            _ => (20 * Gb, 5 * Gb, 1, 2_000),
+            // Longer than the sender's 2 s pause, or rows would reach the disk while the cloud answers.
+            BufferProfile.Server => (100 * Gb, 10 * Gb, 3, 5_000),
+            _ => (20 * Gb, 5 * Gb, 3, 2_000),
         };
 
-        var automatic = Math.Clamp((machine.DiskFreeBytes + bufferUsedBytes) / 4, MinBufferMb * Mb, cap);
+        // On a small disk the profile's reserve can be more than is ever free.
+        if (machine.DiskTotalBytes is { } total) minFree = Math.Min(minFree, total / 20);
+        var automatic = machine.DiskFreeBytes is { } free ? Math.Clamp((free + bufferUsedBytes) / 4, MinBufferMb * Mb, cap) : 1 * Gb;
         return new BufferLimits(
             profile,
             settings.MaxBufferMb is { } mb ? Math.Max(mb, MinBufferMb) * Mb : automatic,
-            settings.MinFreeDiskMb is { } free ? free * Mb : minFree,
+            settings.MinFreeDiskMb is { } reserve ? reserve * Mb : minFree,
             TimeSpan.FromSeconds(settings.MemorySeconds ?? memorySeconds),
             settings.BackfillRowsPerSecond ?? rate);
     }

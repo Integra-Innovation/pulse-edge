@@ -85,7 +85,7 @@ public static class BufferEndpoints
         {
             Profile = status.Limits.Profile.ToString().ToLowerInvariant(),
             status.UsedBytes,
-            status.Limits.MaxBytes,
+            MaxBytes = status.UsableBytes, // what the disk leaves of the limit
             status.Limits.MinFreeBytes,
             status.DiskFreeBytes,
             MemorySeconds = (int)status.Limits.MemoryTime.TotalSeconds,
