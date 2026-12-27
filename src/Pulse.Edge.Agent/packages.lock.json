@@ -117,8 +117,8 @@
       },
       "log4net": {
         "type": "Transitive",
-        "resolved": "3.3.1",
-        "contentHash": "fgQ8XkqF0r4/CRfAq8xZqlPrG0/9n4rJAa1HlFGQMXtCAxbbLzXyuXCbu65NUbcKzQ9KDYr4239NNqipVRCv6A==",
+        "resolved": "3.6.0",
+        "contentHash": "LKkom1WX2wJWe7COrfGvQwaobvLrzxI2ky/IrEFyQlsmj/HGTy284fKiTqb1IusL7zozOgKlzAp56twVMyujBw==",
         "dependencies": {
           "System.Configuration.ConfigurationManager": "4.5.0"
         }
@@ -766,7 +766,7 @@
         "dependencies": {
           "BACnet": "[3.0.2, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.0, )",
-          "log4net": "[3.3.1, )"
+          "log4net": "[3.6.0, )"
         }
       },
       "pulse.edge.protocols.libplctag": {

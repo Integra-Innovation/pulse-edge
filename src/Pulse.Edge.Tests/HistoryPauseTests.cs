@@ -239,16 +239,13 @@ public class SyncServiceHistoryPauseTests
 
     private static async Task<List<QueueTelemetry>> Rows(string ds)
     {
-        using var db = new QueueDbContext();
-        return await db.QueueTelemetry.AsNoTracking().Where(x => x.DataSourceId == ds).ToListAsync();
+        var waiting = await new QueueStorageService().GetNewestPendingTelemetryAsync(1_000);
+        return waiting.Where(x => x.DataSourceId == ds).ToList();
     }
 
     private static async Task Cleanup(QueueStorageService storage, string ds)
     {
-        using (var db = new QueueDbContext())
-        {
-            await db.QueueTelemetry.Where(x => x.DataSourceId == ds).ExecuteDeleteAsync();
-        }
+        await storage.ClearTelemetryAsync();
         await storage.SetHistoryPauseAsync(string.Empty, null);
     }
 
@@ -304,6 +301,114 @@ public class SyncServiceHistoryPauseTests
         {
             await Cleanup(storage, ds);
         }
+    }
+
+    [Fact]
+    public async Task RefusedRows_AreSetAsideWithTheReason_AndTheRestIsDelivered()
+    {
+        var (storage, config, ds) = await Arrange();
+        try
+        {
+            const string partly = "{\"accepted\":1,\"rejected\":1,\"errors\":[{\"index\":1,\"reason\":\"unknown data source\"},{\"index\":7,\"reason\":\"out of range\"}]}";
+            var step = await Service(storage, HttpStatusCode.Accepted, partly).SyncTelemetryOnceAsync(config, "http://localhost:3000");
+            Assert.False(step.BackOff);
+            Assert.Empty(await Rows(ds));
+            var refused = Assert.Single(await Refused(ds));
+            Assert.Equal("unknown data source", refused.Reason);
+            Assert.Equal("{\"kw\":1.6}", refused.MetricsJson);
+
+            // A refused request (400) blocks nothing and deletes nothing either.
+            await storage.EnqueueTelemetryAsync(ds, T0.AddSeconds(9), "kw", 1.9, "Good");
+            step = await Service(storage, HttpStatusCode.BadRequest, "body must be an array").SyncTelemetryOnceAsync(config, "http://localhost:3000");
+            Assert.False(step.BackOff);
+            Assert.Empty(await Rows(ds));
+            Assert.Contains("body must be an array", (await Refused(ds))[1].Reason, StringComparison.Ordinal);
+        }
+        finally
+        {
+            using (var db = new QueueDbContext()) await db.RejectedTelemetry.ExecuteDeleteAsync();
+            await Cleanup(storage, ds);
+        }
+    }
+
+    [Fact]
+    public async Task Endless_400_answers_keep_the_backlog_instead_of_setting_it_aside()
+    {
+        var (storage, config, ds) = await Arrange();
+        try
+        {
+            for (var i = 0; i < 300; i++) await storage.EnqueueTelemetryAsync(ds, T0.AddSeconds(10 + i), "kw", i, "Good");
+            var service = Service(storage, HttpStatusCode.BadRequest, "<html>proxy</html>");
+            for (var i = 0; i < 5; i++) await service.SyncTelemetryOnceAsync(config, "http://localhost:3000");
+
+            Assert.Equal(3, (await Refused(ds)).Count);
+            Assert.Equal(299, (await Rows(ds)).Count);
+            Assert.True((await service.SyncTelemetryOnceAsync(config, "http://localhost:3000")).BackOff);
+        }
+        finally
+        {
+            using (var db = new QueueDbContext()) await db.RejectedTelemetry.ExecuteDeleteAsync();
+            await Cleanup(storage, ds);
+        }
+    }
+
+    private sealed class RefusesBadRows : System.Net.Http.HttpMessageHandler
+    {
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken ct)
+        {
+            var bad = (await request.Content!.ReadAsStringAsync(ct)).Contains("\"bad\"", StringComparison.Ordinal);
+            return new System.Net.Http.HttpResponseMessage(bad ? HttpStatusCode.BadRequest : HttpStatusCode.Accepted) { Content = new System.Net.Http.StringContent(bad ? "bad row" : Normal) };
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(10)]
+    public async Task Many_bad_rows_at_the_front_do_not_block_the_good_ones(int badRows)
+    {
+        var (storage, config, ds) = await Arrange();
+        try
+        {
+            await storage.ClearTelemetryAsync();
+            for (var i = 0; i < 300; i++) await storage.EnqueueTelemetryAsync(ds, T0.AddSeconds(i), i < badRows ? "bad" : "kw", i, "Good");
+            var service = new SyncService(NullLogger<SyncService>.Instance, storage, new CloudClient(NullLogger<CloudClient>.Instance, new RefusesBadRows()));
+            for (var i = 0; i < 3; i++) Assert.False((await service.SyncTelemetryOnceAsync(config, "http://localhost:3000")).BackOff);
+
+            Assert.Empty(await Rows(ds));
+            Assert.Equal(badRows, (await Refused(ds)).Count);
+        }
+        finally
+        {
+            using (var db = new QueueDbContext()) await db.RejectedTelemetry.ExecuteDeleteAsync();
+            await Cleanup(storage, ds);
+        }
+    }
+
+    [Fact]
+    public async Task A_failure_while_settling_leaves_the_rows_ready_to_be_sent_again()
+    {
+        var (storage, config, ds) = await Arrange();
+        using var db = new QueueDbContext();
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE RejectedTelemetry RENAME TO RejectedTelemetryAway");
+        try
+        {
+            const string oneRefused = "{\"accepted\":1,\"rejected\":1,\"errors\":[{\"index\":0,\"reason\":\"no\"}]}";
+            await Assert.ThrowsAnyAsync<Exception>(() => Service(storage, HttpStatusCode.Accepted, oneRefused).SyncTelemetryOnceAsync(config, "http://localhost:3000"));
+            var rows = await Rows(ds);
+            Assert.Equal(2, rows.Count);
+            Assert.All(rows, r => Assert.False(r.IsSending));
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE RejectedTelemetryAway RENAME TO RejectedTelemetry");
+            await Cleanup(storage, ds);
+        }
+    }
+
+    private static async Task<List<RejectedTelemetry>> Refused(string ds)
+    {
+        using var db = new QueueDbContext();
+        return await db.RejectedTelemetry.AsNoTracking().Where(x => x.DataSourceId == ds).OrderBy(x => x.Id).ToListAsync();
     }
 
     [Fact]

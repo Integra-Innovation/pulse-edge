@@ -71,12 +71,18 @@ public sealed class AuthorizationMatrixTests(PulseEdgeAppFactory factory) : ICla
         ["DELETE /api/oee/channels/{id}"] = Access.AdminMutation,
         ["POST /api/simulator/scenarios/{id}/events"] = Access.AdminMutation,
 
+        ["PUT /api/buffer/settings"] = Access.AdminMutation,
+        ["DELETE /api/buffer/rejected"] = Access.AdminMutation,
+
         // --- Admin-only reads (handler IsInRole check) ---
         ["GET /api/users"] = Access.AdminRead,
         ["GET /api/backups/configuration"] = Access.AdminRead,
 
         // --- Authenticated reads (ReadOnly allowed) ---
         ["GET /api/buffer/telemetry"] = Access.AuthenticatedRead,
+        ["GET /api/buffer/status"] = Access.AuthenticatedRead,
+        ["GET /api/buffer/rejected"] = Access.AuthenticatedRead,
+        ["GET /api/buffer/rejected/export"] = Access.AuthenticatedRead,
         ["GET /api/adapters"] = Access.AuthenticatedRead,
         ["GET /api/adapters/templates/modbus-power-meters"] = Access.AuthenticatedRead,
         ["GET /api/auth/me"] = Access.AuthenticatedRead,

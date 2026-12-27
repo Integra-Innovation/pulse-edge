@@ -1,5 +1,6 @@
 import { Layers } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import BufferCapacityPanel from './BufferCapacityPanel';
 import type { BufferTelemetryItem, OeeOutboxItem } from '../types';
 
 const formatToLocalTime = (dateStr: string | null | undefined) => {
@@ -61,15 +62,16 @@ export default function BufferTab({ bufferTelemetry, oeeOutbox }: BufferTabProps
         </div>
       </div>
 
+      <BufferCapacityPanel />
+
       <div className="panel">
         <div className="panel-header">
           <div className="panel-header-col">
-            <h2 className="panel-title">Pending Telemetry Queue — <code>QueueTelemetry</code></h2>
+            <h2 className="panel-title">Pending Telemetry Queue</h2>
             <span className="panel-subtitle">
-              Each row = one stream snapshot (all metrics merged by poll tick)
+              The newest 50 rows waiting for the cloud. Each row = one stream snapshot (all metrics merged by poll tick)
             </span>
           </div>
-          <span className="badge info">{bufferTelemetry.length} frame{bufferTelemetry.length !== 1 ? 's' : ''}</span>
         </div>
 
         <div className="table-scroll-md">

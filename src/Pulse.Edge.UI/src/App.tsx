@@ -132,6 +132,8 @@ function EdgeInner({ forceOnboarding = false }: { forceOnboarding?: boolean }) {
 
   // Split Polling Hooks
   useDashboardData(pollingInterval); // Polls dashboard and diagnostics
+  // The buffer list holds only the newest 50 rows; the dashboard knows the real count.
+  const pendingTelemetry = Math.max(dashboard?.queue.pendingTelemetry ?? 0, bufferTelemetry.length);
   useBufferStatus(2000);             // Polls buffer status and updates live logs
   useAdaptersList(activeTab === 'protocols', 3000); // Polls adapters only when tab is active
   useDatapointsList(activeTab === 'tags' || activeTab === 'datasources' || activeTab === 'oee', pollingInterval); // Polls tags when active
@@ -450,10 +452,10 @@ function EdgeInner({ forceOnboarding = false }: { forceOnboarding?: boolean }) {
           <button 
             className={`menu-item ${activeTab === 'buffer' ? 'active' : ''}`}
             onClick={() => setActiveTab('buffer')}
-            title={isSidebarCollapsed ? `${t('nav.buffer')} (${bufferTelemetry.length + oeeOutbox.length})` : undefined}
+            title={isSidebarCollapsed ? `${t('nav.buffer')} (${pendingTelemetry + oeeOutbox.length})` : undefined}
           >
             <Layers size={18} />
-            {!isSidebarCollapsed && <span>{t('nav.buffer')} ({bufferTelemetry.length + oeeOutbox.length})</span>}
+            {!isSidebarCollapsed && <span>{t('nav.buffer')} ({pendingTelemetry + oeeOutbox.length})</span>}
           </button>
 
           <button
@@ -511,7 +513,7 @@ function EdgeInner({ forceOnboarding = false }: { forceOnboarding?: boolean }) {
                 <DashboardTab
                   isSyncEnabled={isSyncEnabled}
                   handleToggleSync={handleToggleSync}
-                  bufferTelemetry={bufferTelemetry}
+                  pendingTelemetry={pendingTelemetry}
                   telemetryWarningThreshold={telemetryWarningThreshold}
                   oeeOutbox={oeeOutbox}
                   eventWarningThreshold={eventWarningThreshold}

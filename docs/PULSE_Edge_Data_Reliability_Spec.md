@@ -24,7 +24,7 @@ The Edge MUST NEVER silently hide communication problems or interpolate fake dat
                 ↓
      Quality & Diagnostic Evaluation
                 ↓ (Upsert merged metrics/qualities)
-      Local Storage Buffer (SQLite: QueueTelemetry)
+      Local Telemetry Buffer (memory, then block files)
                 ↓ (SyncService batch read)
      Cloud Sync (HTTP API: POST /edge/telemetry)
                 ↓
@@ -97,18 +97,8 @@ The polling loop evaluates communication status and updates both local diagnosti
 
 ## Local SQLite Storage Schema
 
-### 1. Telemetry Queue (`QueueTelemetry` Table)
-Holds the store-and-forward telemetry outbox. Uses a merged-metrics format where multiple metrics polled at the same tick share a single row.
-
-| Column | Type | Description |
-|---|---|---|
-| `Id` | `INTEGER` | Primary Key, Auto-increment |
-| `DataSourceId` | `TEXT` | ID of the data stream (e.g., `"DS001"`) |
-| `Timestamp` | `DATETIME` | Poll-tick UTC timestamp (millisecond precision) |
-| `MetricsJson` | `TEXT` | Serialized JSON dictionary of numeric values (e.g., `{"temp":85.3}`) |
-| `QualitiesJson`| `TEXT` | Serialized JSON dictionary of metric qualities (e.g., `{"temp":"Good"}`) |
-| `RetryCount` | `INTEGER` | Number of failed sync attempts |
-| `IsSending` | `BOOLEAN` | Lock flag indicating record is in-flight to cloud |
+### 1. Telemetry Buffer (block files)
+Telemetry waits in memory for a few seconds, then in block files under `<data dir>/buffer`, outside `edge.db`. Metrics polled at the same tick share one row. Layout, limits and failure handling: [`know-how/telemetry_buffer.md`](../know-how/telemetry_buffer.md).
 
 ### 2. DataPoint Config Table (`DataPoints`)
 Tracks physical tag mapping, polling configurations, and live diagnostics.
@@ -152,5 +142,5 @@ Rather than publishing status to an MQTT broker, the Edge Agent reports health d
 ## Design Rules
 
 1. **Never Silently Interpolate**: Under no circumstance should the Edge generate dummy/fake values when communication fails.
-2. **Explicit Bad Quality**: Missed polls MUST generate a record in `QueueTelemetry` with the timestamp, an omitted metric value (due to numeric limits), and an explicit bad quality status (`DeviceTimeout`/`CommunicationLost`) in `QualitiesJson`.
+2. **Explicit Bad Quality**: Missed polls MUST generate a record in the telemetry buffer with the timestamp, an omitted metric value (due to numeric limits), and an explicit bad quality status (`DeviceTimeout`/`CommunicationLost`) in `QualitiesJson`.
 3. **Strict Data Separation**: In-flight sync errors use the store-and-forward queue mechanism, while physical connection failures degrade telemetry quality.

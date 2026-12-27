@@ -87,14 +87,14 @@ In single-port publish, the UI lives *inside* the API assembly as an embedded re
 ### Acquisition pipeline (the hot path)
 
 ```
-Device ──driver──> DriverPoller ──> QueueStorageService (SQLite) ──> SyncService/CloudClient ──> PULSE Cloud
+Device ──driver──> DriverPoller ──> QueueStorageService (TelemetryBuffer) ──> SyncService/CloudClient ──> PULSE Cloud
 ```
 
 A parallel OEE data plane (OeeStateEngine → OeeOutboxMessages → OeeSyncService → POST /edge/oee/*) reports per-machine state transitions and counters with per-channel sequence numbers — contract: know-how/cloud_oee_ingestion.md; it deliberately bypasses /edge/telemetry.
 
 - **Protocol drivers** — one project per protocol: `Protocols.OpcUa`, `.Modbus`, `.MqttProtocol`, `.LibPlcTag` (EtherNet/IP), `.S7Net` (Siemens S7), `.RestApi`, `.Bacnet`, plus the built-in `SimulatorDriver`. The **Simulator is a shipped, first-class driver** (not just a test fixture) — it generates synthetic tag data for demos, commissioning without hardware, and pre-deployment validation; keep it in production builds. All drivers implement `IProtocolDriver` and are registered **Transient** so each adapter instance gets an isolated connection.
 - **DriverPollers** (`Agent/Drivers/*Poller.cs`) wrap each driver with polling/scheduling; `DriverPollerRegistry` (singleton) maps adapters to pollers. Polling semantics: `know-how/tag_polling_mechanism.md`.
-- **`QueueStorageService`** (`Pulse.Edge.Storage`) — the single SQLite store (EF Core, `QueueDbContext`). Holds queued telemetry, OEE channels + outbox, adapters, data sources, data points, stream templates, local users, audit + diagnostic events. `InitializeAsync()` runs at startup before hosted services to avoid races. The telemetry table (`QueueTelemetry`) is dropped only when a legacy pre-merged-metrics schema is detected (missing the `MetricsJson` column); on an already-migrated device it is never dropped, so buffered telemetry survives restarts — this is the durability boundary — Roadmap Phase 4 hardens it further (WAL, retention, disk thresholds).
+- **`QueueStorageService`** (`Pulse.Edge.Storage`) — the single SQLite store (EF Core, `QueueDbContext`). Holds OEE channels + outbox, adapters, data sources, data points, stream templates, local users, audit + diagnostic events. `InitializeAsync()` runs at startup before hosted services to avoid races. Telemetry itself waits in the **telemetry buffer** (`Buffering/TelemetryBuffer`): a few seconds in memory, then size-limited block files under `<data dir>/buffer`, up to 7 days. Read `know-how/telemetry_buffer.md` before touching it. The old `QueueTelemetry` table is only emptied into the buffer at startup.
 - **`SyncService` + `CloudClient`** (`Pulse.Edge.Cloud`) — store-and-forward delivery to cloud; `CloudProvisioningService` handles pairing/registration.
 - **`EdgeConfigMonitor`** — watches local config and reconciles the running adapter/poller set.
 
@@ -126,5 +126,5 @@ Supporting specs live in `docs/` (Data Reliability, Diagnostic Logging, Cloud In
 - **Warnings are errors.** The build runs `--warnaserror`; don't introduce warnings.
 - **Committed lockfiles** for both NuGet (`packages.lock.json`) and pnpm (`pnpm-lock.yaml`). Regenerate via restore/install after dependency changes — never hand-edit.
 - Drivers stay **Transient** and self-isolating; shared services (storage, registry, cloud) are **Singleton**.
-- SQLite (`edge.db` + `-wal`/`-shm`) is the only local datastore — no server database. It is the durability boundary; treat schema/queue changes with the reliability gates in mind.
+- SQLite (`edge.db` + `-wal`/`-shm`) and the telemetry block files (`buffer/*.db`, also SQLite) are the only local datastore — no server database. They are the durability boundary; treat schema/queue changes with the reliability gates in mind.
 - Don't push to `main`; it's protected. Branch, PR, let CI pass.

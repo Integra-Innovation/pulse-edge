@@ -109,6 +109,24 @@ export interface BufferTelemetryItem {
   isSending: boolean;
 }
 
+/** GET /api/buffer/status. A null setting means automatic: chosen from the machine. */
+export interface BufferStatus {
+  profile: 'small' | 'standard' | 'server';
+  usedBytes: number;
+  maxBytes: number;
+  minFreeBytes: number;
+  diskFreeBytes: number | null; // null = the system could not tell
+  memorySeconds: number;
+  pendingRows: number;
+  memoryRows: number;
+  oldestPendingUtc: string | null;
+  rowsPerSecond: number;
+  daysAtCurrentRate: number | null;
+  maxDays: number;
+  rejectedRows: number;
+  settings: { maxBufferMb: number | null; minFreeDiskMb: number | null; memorySeconds: number | null };
+}
+
 export interface OeeOutboxItem {
   id: number;
   channelId: number;

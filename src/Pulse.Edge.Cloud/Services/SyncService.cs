@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Pulse.Edge.Storage.Models;
 using Pulse.Edge.Storage.Services;
 
 namespace Pulse.Edge.Cloud.Services;
@@ -12,6 +14,9 @@ public class SyncService
     private readonly ILogger<SyncService> _logger;
     private readonly QueueStorageService _storageService;
     private readonly CloudClient _cloudClient;
+
+    private const int MaxBadRowsInARow = 3;
+    private int _badRequestsInARow; // single rows answered with 400 since the last success
 
     public SyncService(
         ILogger<SyncService> logger,
@@ -23,7 +28,7 @@ public class SyncService
         _cloudClient = cloudClient;
     }
 
-    // Runs indefinitely in the background to sync SQLite records to PULSE Cloud
+    // Runs indefinitely in the background to send buffered records to PULSE Cloud
     public async Task StartSyncLoopAsync(string deviceId, string apiKey, CancellationToken stoppingToken)
     {
         _logger.LogInformation("PULSE Cloud Sync loop started.");
@@ -72,7 +77,7 @@ public class SyncService
                 {
                     if (!isSyncCurrentlyPaused)
                     {
-                        _logger.LogWarning("[Sync] Cloud sync has been paused by the user. Telemetry is buffering inside SQLite.");
+                        _logger.LogWarning("[Sync] Cloud sync has been paused by the user. Telemetry is kept in the local buffer.");
                         isSyncCurrentlyPaused = true;
                     }
                 }
@@ -82,7 +87,7 @@ public class SyncService
                 _logger.LogError(ex, "Unexpected error in Sync Service worker loop.");
             }
 
-            // If no data was present in the queues, sleep for 2 seconds before polling SQLite again
+            // If no data was present in the queues, sleep for 2 seconds before looking again
             if (!processedAnyData)
             {
                 await Task.Delay(2000, stoppingToken);
@@ -111,56 +116,128 @@ public class SyncService
     }
 
     /// <summary>
-    /// Sends one pending telemetry batch and settles it: per-batch semantics are unchanged.
-    /// A 202 deletes the batch even when the cloud paused history (accepted = 0 is expected
-    /// then; a retry would be dropped the same way, so there is no paused backlog to keep).
-    /// 400 drops it, 401 keeps it and marks the key revoked, anything else keeps it for retry.
+    /// Takes one pending telemetry batch from the buffer, oldest first, and sends it.
     /// </summary>
-    public async Task<TelemetryStep> SyncTelemetryOnceAsync(Pulse.Edge.Storage.Models.DeviceConfig config, string baseUrl)
+    public async Task<TelemetryStep> SyncTelemetryOnceAsync(DeviceConfig config, string baseUrl)
     {
-        var telemetryBatch = await _storageService.GetPendingTelemetryBatchAsync(batchSize: 100);
-        if (!telemetryBatch.Any()) return new TelemetryStep(false, false);
+        var batch = await _storageService.GetPendingTelemetryBatchAsync(batchSize: 100);
+        return batch.Count == 0 ? default : await SendAsync(config, baseUrl, batch);
+    }
 
-        var outcome = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, telemetryBatch);
-        var ids = telemetryBatch.Select(x => x.Id).ToList();
-
-        switch (outcome.Result)
+    private async Task<TelemetryStep> SendAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows)
+    {
+        try
         {
-            case TelemetrySyncResult.Success:
-                // Delete from local queue database
-                await _storageService.CompleteTelemetryBatchAsync(ids);
-                _logger.LogInformation("[Sync] Successfully synced and cleared {Count} telemetry records.", telemetryBatch.Count);
-                await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
-                return new TelemetryStep(true, false);
-
-            case TelemetrySyncResult.ClientError:
-                // Remove from outbox because they are malformed and won't succeed on retry
-                await _storageService.CompleteTelemetryBatchAsync(ids);
-                _logger.LogError("[Sync] Telemetry upload failed with ClientError (400). Cleared {Count} records to avoid blocking the queue.", telemetryBatch.Count);
-                return new TelemetryStep(true, false);
-
-            case TelemetrySyncResult.Unauthorized:
-                // Unlock records and increment retry counts (keep them queued)
-                await _storageService.FailTelemetryBatchAsync(ids);
-                _logger.LogError("[Sync] Telemetry upload failed with Unauthorized (401). API Key has been revoked. Stopping sync loop.");
-
-                // Clear API key and mark status as Revoked
-                config.ApiKey = "";
-                config.SiteId = "";
-                config.SiteName = "";
-                config.CloudStatus = "Revoked";
-                await _storageService.SaveDeviceConfigAsync(config);
-                return new TelemetryStep(true, false);
-
-            default: // TransientError
-                // Unlock records and increment retry counts
-                await _storageService.FailTelemetryBatchAsync(ids);
-                _logger.LogWarning("[Sync] Telemetry upload failed with TransientError. Re-queued items for retry.");
-                return new TelemetryStep(true, true);
+            return await SendPartsAsync(config, baseUrl, rows);
+        }
+        catch
+        {
+            // For example edge.db was busy. Without this the rows would count as "being sent" until
+            // a restart. Rows settled before the failure are gone from the buffer and ignored here.
+            await _storageService.FailTelemetryBatchAsync(rows.Select(r => r.Id));
+            throw;
         }
     }
 
-    private async Task ApplyHistoryPauseAsync(Pulse.Edge.Storage.Models.DeviceConfig config, HistoryPauseNotice? notice)
+    /// <summary>
+    /// Sends claimed rows and settles every one of them: delivered, set aside, or back for a retry.
+    /// A 202 delivers them, except the ones it names as refused. This holds even when the cloud
+    /// paused history (accepted = 0 is expected then; a retry would be dropped the same way).
+    /// A request the server refuses as a whole (400, 413) is cut in half and tried again, so one
+    /// bad row is set aside alone instead of taking its neighbours with it.
+    /// </summary>
+    private async Task<TelemetryStep> SendPartsAsync(DeviceConfig config, string baseUrl, List<QueueTelemetry> rows)
+    {
+        var parts = new Stack<List<QueueTelemetry>>([rows]);
+        while (parts.TryPop(out var part))
+        {
+            var outcome = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, part);
+
+            switch (outcome.Result)
+            {
+                case TelemetrySyncResult.Success:
+                    _badRequestsInARow = 0;
+                    await SettleDeliveredAsync(config, part, outcome);
+                    break;
+
+                case TelemetrySyncResult.ClientError when _badRequestsInARow >= MaxBadRowsInARow:
+                    // Single rows were refused one after another. Either they are all bad, or a proxy
+                    // or a wrong address answers 400 to anything. The newest row tells which.
+                    var waiting = part.Concat(parts.SelectMany(p => p)).ToList();
+                    if (waiting.Count > 1)
+                    {
+                        List<QueueTelemetry> newest = [waiting[^1]];
+                        var probe = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, newest);
+                        if (probe.Result == TelemetrySyncResult.Success)
+                        {
+                            _badRequestsInARow = 0;
+                            await SettleDeliveredAsync(config, newest, probe);
+                            parts.Clear();
+                            parts.Push(waiting[..^1]);
+                            break;
+                        }
+                    }
+                    await PutBackAsync(part, parts);
+                    if (_badRequestsInARow++ == MaxBadRowsInARow)
+                    {
+                        _logger.LogError("[Sync] The cloud address answers every telemetry upload with 400. Readings are kept in the buffer and tried again. Check the cloud address and any proxy in between. Last answer: {Error}", outcome.Error);
+                    }
+                    return new TelemetryStep(true, true);
+
+                case TelemetrySyncResult.ClientError or TelemetrySyncResult.TooLarge when part.Count > 1:
+                    parts.Push(part[(part.Count / 2)..]);
+                    parts.Push(part[..(part.Count / 2)]);
+                    break;
+
+                case TelemetrySyncResult.ClientError or TelemetrySyncResult.TooLarge:
+                    // The same request would fail again and block everything behind it. Set the row
+                    // aside instead of deleting it.
+                    if (outcome.Result == TelemetrySyncResult.ClientError) _badRequestsInARow++;
+                    var reason = string.IsNullOrWhiteSpace(outcome.Error) ? "The cloud refused the request (400)." : $"The cloud refused the request: {outcome.Error}";
+                    await _storageService.SetTelemetryAsideAsync([(part[0], reason)]);
+                    _logger.LogError("[Sync] The cloud refused a telemetry record of {DataSource}. It was set aside so it does not block the buffer.", part[0].DataSourceId);
+                    break;
+
+                case TelemetrySyncResult.Unauthorized:
+                    await PutBackAsync(part, parts);
+                    _logger.LogError("[Sync] Telemetry upload failed with Unauthorized (401). API Key has been revoked. Stopping sync loop.");
+
+                    // Clear API key and mark status as Revoked
+                    config.ApiKey = "";
+                    config.SiteId = "";
+                    config.SiteName = "";
+                    config.CloudStatus = "Revoked";
+                    await _storageService.SaveDeviceConfigAsync(config);
+                    return new TelemetryStep(true, false);
+
+                default: // TransientError
+                    await PutBackAsync(part, parts);
+                    _logger.LogWarning("[Sync] Telemetry upload failed with TransientError. Re-queued items for retry.");
+                    return new TelemetryStep(true, true);
+            }
+        }
+        return new TelemetryStep(true, false);
+    }
+
+    /// <summary>Settles rows a 202 answered: refused ones are set aside with the reason, the rest leaves the buffer.</summary>
+    private async Task SettleDeliveredAsync(DeviceConfig config, List<QueueTelemetry> part, TelemetrySendOutcome outcome)
+    {
+        await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
+        var refused = (outcome.RefusedRows ?? [])
+            .Where(e => e.Index >= 0 && e.Index < part.Count)
+            .DistinctBy(e => e.Index)
+            .Select(e => (part[e.Index], e.Reason ?? string.Empty))
+            .ToList();
+        await _storageService.SetTelemetryAsideAsync(refused);
+        await _storageService.CompleteTelemetryBatchAsync(part.Select(r => r.Id));
+        _logger.LogInformation("[Sync] Sent {Count} telemetry records; {Refused} refused by the cloud and set aside.", part.Count - refused.Count, refused.Count);
+    }
+
+    /// <summary>Returns the failed part and everything not tried yet to the buffer.</summary>
+    private Task PutBackAsync(List<QueueTelemetry> part, Stack<List<QueueTelemetry>> rest) =>
+        _storageService.FailTelemetryBatchAsync(part.Concat(rest.SelectMany(p => p)).Select(r => r.Id));
+
+    private async Task ApplyHistoryPauseAsync(DeviceConfig config, HistoryPauseNotice? notice)
     {
         switch (DecideHistoryPause(config.HistoryPausedQuota, config.HistoryPausedSince, notice))
         {

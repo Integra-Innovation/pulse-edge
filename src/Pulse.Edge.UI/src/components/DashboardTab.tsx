@@ -6,7 +6,6 @@ import OperationalOverview from './Dashboard/OperationalOverview';
 import DashboardDetailModal, { type DashboardDrilldown } from './Dashboard/DashboardDetailModal';
 import type {
   DiagnosticData,
-  BufferTelemetryItem,
   OeeOutboxItem,
   DriverAdapter,
   DataPoint,
@@ -17,7 +16,7 @@ import type {
 interface DashboardTabProps {
   isSyncEnabled: boolean;
   handleToggleSync: () => void;
-  bufferTelemetry: BufferTelemetryItem[];
+  pendingTelemetry: number;
   telemetryWarningThreshold: number;
   oeeOutbox: OeeOutboxItem[];
   eventWarningThreshold: number;
@@ -44,7 +43,7 @@ interface DashboardTabProps {
 export default function DashboardTab({
   isSyncEnabled,
   handleToggleSync,
-  bufferTelemetry,
+  pendingTelemetry,
   telemetryWarningThreshold,
   oeeOutbox,
   eventWarningThreshold,
@@ -174,9 +173,9 @@ export default function DashboardTab({
     return <span className="cell-mono-code">{payloadStr}</span>;
   };
 
-  const telemetryDanger = bufferTelemetry.length >= telemetryWarningThreshold;
+  const telemetryDanger = pendingTelemetry >= telemetryWarningThreshold;
   const eventsDanger = oeeOutbox.length >= eventWarningThreshold;
-  const totalBuffered = bufferTelemetry.length + oeeOutbox.length;
+  const totalBuffered = pendingTelemetry + oeeOutbox.length;
   const bufferStateClass = telemetryDanger || eventsDanger
     ? 'is-danger'
     : totalBuffered > 0
@@ -211,14 +210,14 @@ export default function DashboardTab({
         <span className={`ops-status-item ${isConnected ? 'is-good' : 'is-bad'}`}><i />Node <b>{isConnected ? 'Connected' : 'Disconnected'}</b></span>
         <button className={`ops-status-item ${isSyncEnabled ? 'is-good' : 'is-warn'}`} onClick={handleToggleSync} title="Toggle cloud synchronization">{isSyncEnabled ? <Pause size={12}/> : <Play size={12}/>}Cloud sync <b>{isSyncEnabled ? 'Online' : 'Paused'}</b></button>
         <span className={`ops-status-item ${bufferStateClass}`}><i />Buffer <b>{bufferStateText}</b></span>
-        <span className="ops-status-item">Telemetry queue <b>{bufferTelemetry.length}</b></span>
+        <span className="ops-status-item">Telemetry queue <b>{pendingTelemetry}</b></span>
         <span className="ops-status-item">OEE queue <b>{oeeOutbox.length}</b></span>
         <span className={`ops-refresh-state ${operationalDataStale ? 'is-stale' : ''}`}>{operationalDataStale ? 'Stale data · last success ' : 'Updated '}{operationalRefreshedAt ? operationalRefreshedAt.toLocaleTimeString() : '—'}</span>
       </div>
 
       <OperationalOverview adapters={adapters} datapoints={datapoints} datasources={datasources} onSelect={setDrilldown} oeeStatus={oeeStatus} onOpenOee={onOpenOee}/>
 
-      {(telemetryDanger || eventsDanger) && <div className="ops-queue-alert"><strong>Queue threshold exceeded.</strong> Telemetry: {bufferTelemetry.length}/{telemetryWarningThreshold} · OEE: {oeeOutbox.length}/{eventWarningThreshold}</div>}
+      {(telemetryDanger || eventsDanger) && <div className="ops-queue-alert"><strong>Queue threshold exceeded.</strong> Telemetry: {pendingTelemetry}/{telemetryWarningThreshold} · OEE: {oeeOutbox.length}/{eventWarningThreshold}</div>}
 
       {!showLiveFeedPanel && !showDiagnosticsPanel ? (
         <div className="panel panel-empty-centered">

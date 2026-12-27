@@ -5,19 +5,39 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Linq;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Pulse.Edge.Storage.Buffering;
 using Pulse.Edge.Storage.Models;
 
 namespace Pulse.Edge.Storage.Services;
 
 public class QueueStorageService
 {
-    // ─────────────────────────────────────────────────────────────────────────
-    // Buffer limits
-    // ─────────────────────────────────────────────────────────────────────────
-    private const int MaxBufferRows = 10_000;
-    private static readonly TimeSpan MaxBufferAge = TimeSpan.FromDays(7);
-    private static long _lastBufferLossCriticalTicks;
+    // The telemetry buffer of the current data directory. Shared by every QueueStorageService in
+    // the process, so there is one in-memory list and one writer.
+    private static TelemetryBuffer Buffer
+    {
+        get
+        {
+            var dataDirectory = QueueDbContext.ResolveDataDirectory();
+            var databasePath = Path.Combine(dataDirectory, "edge.db");
+            return TelemetryBuffer.ForDirectory(Path.Combine(dataDirectory, "buffer"), () =>
+            {
+                MachineInfo? lastKnown = null; // one failed disk check must not change the limits
+                return new TelemetryBuffer.Options
+                {
+                    LoadLimits = used =>
+                    {
+                        var machine = MachineInfo.Read(dataDirectory);
+                        if (machine.DiskFreeBytes != null) lastKnown = machine;
+                        return LoadBufferLimits(databasePath, lastKnown ?? machine, used);
+                    },
+                    Notify = notice => WriteBufferNotice(databasePath, notice),
+                };
+            });
+        }
+    }
 
     // Serializes InitializeAsync's schema work (CREATE/ALTER/DROP TABLE, PRAGMA) across
     // concurrent callers within this process. On the real device this runs once at startup
@@ -507,6 +527,7 @@ public class QueueStorageService
         catch {}
 
         await EnsureTelemetrySchemaAsync(db);
+        await PrepareBufferAsync(Path.Combine(QueueDbContext.ResolveDataDirectory(), "edge.db"), Buffer, TimeSpan.FromMinutes(1));
 
         // Safety check: reset sending status for any items stuck in-flight due to an abrupt
         // shutdown/crash. This must run at most ONCE per process lifetime, not once per
@@ -588,7 +609,25 @@ public class QueueStorageService
         catch {}
     }
 
-    // ── Telemetry Queue Migration ─────────────────────────────────────────────
+    private static Task EnsureBufferTablesAsync(QueueDbContext db) => db.Database.ExecuteSqlRawAsync(@"
+        CREATE TABLE IF NOT EXISTS BufferSettings (
+            Id INTEGER NOT NULL PRIMARY KEY,
+            MaxBufferMb INTEGER,
+            MinFreeDiskMb INTEGER,
+            MemorySeconds INTEGER,
+            BackfillRowsPerSecond INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS RejectedTelemetry (
+            Id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            DataSourceId TEXT NOT NULL,
+            Timestamp TEXT NOT NULL,
+            MetricsJson TEXT NOT NULL,
+            QualitiesJson TEXT NOT NULL,
+            Reason TEXT NOT NULL,
+            RejectedAtUtc TEXT NOT NULL
+        );");
+
+    // ── Old telemetry queue table ─────────────────────────────────────────────
     // Drop old single-metric schema and create the new merged-metrics schema.
     // Old schema: (Id, DataSourceId, PayloadJson, Timestamp, RetryCount, IsSending)
     // New schema: (Id, DataSourceId, Timestamp, MetricsJson, RetryCount, IsSending)
@@ -762,310 +801,216 @@ public class QueueStorageService
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Enqueues a single metric reading into the merged-metrics telemetry buffer with its quality status.
-    ///
-    /// Grouping key: (DataSourceId, Timestamp truncated to ms)
-    ///   - Uses SQLite-native INSERT OR IGNORE + UPDATE json_set/json_remove so that the
-    ///     UNIQUE (DataSourceId, Timestamp) constraint itself drives the upsert.
-    ///   - All tags polled in the same tick for the same stream produce ONE row.
+    /// Adds one reading to the buffer. Readings with the same source and millisecond share a row.
+    /// Returns at once: the row waits in memory and is written to disk within a few seconds if the
+    /// cloud has not taken it by then.
     /// </summary>
-    public async Task EnqueueTelemetryAsync(string dataSourceId, DateTime timestamp, string metricName, double? value, string quality)
+    public Task EnqueueTelemetryAsync(string dataSourceId, DateTime timestamp, string metricName, double? value, string quality)
     {
-        using var db = new QueueDbContext();
+        Buffer.Enqueue(dataSourceId, timestamp, [new(metricName, (value, quality))]);
+        return Task.CompletedTask;
+    }
 
-        // Truncate to millisecond precision — stable, consistent UNIQUE key
-        var ts = new DateTime(
-            timestamp.Year, timestamp.Month, timestamp.Day,
-            timestamp.Hour, timestamp.Minute, timestamp.Second,
-            timestamp.Millisecond, DateTimeKind.Utc);
-
-        // Initial JSON objects for a brand-new row
-        var initialMetrics = value.HasValue
-            ? JsonSerializer.Serialize(new Dictionary<string, double> { [metricName] = value.Value })
-            : "{}";
-        var initialQualities = JsonSerializer.Serialize(new Dictionary<string, string> { [metricName] = quality });
-
-        // The JSON path for json_set, e.g. "$.temperature"
-        var jsonPath = "$." + metricName;
-
-        // Step 1: Insert a new row only if no row exists for this (stream, tick).
-        //         INSERT OR IGNORE silently skips if the UNIQUE constraint fires.
-        await db.Database.ExecuteSqlInterpolatedAsync($@"
-            INSERT OR IGNORE INTO QueueTelemetry (DataSourceId, Timestamp, MetricsJson, QualitiesJson, RetryCount, IsSending)
-            VALUES ({dataSourceId}, {ts}, {initialMetrics}, {initialQualities}, 0, 0)
-        ");
-
-        // Step 2: Merge the metric value into the row's MetricsJson using SQLite json_set or json_remove.
-        if (value.HasValue)
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync($@"
-                UPDATE QueueTelemetry
-                SET MetricsJson = json_set(MetricsJson, {jsonPath}, {value.Value})
-                WHERE DataSourceId = {dataSourceId} AND Timestamp = {ts} AND IsSending = 0
-            ");
-        }
-        else
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync($@"
-                UPDATE QueueTelemetry
-                SET MetricsJson = json_remove(MetricsJson, {jsonPath})
-                WHERE DataSourceId = {dataSourceId} AND Timestamp = {ts} AND IsSending = 0
-            ");
-        }
-
-        // Step 3: Merge the quality status into QualitiesJson using SQLite json_set.
-        await db.Database.ExecuteSqlInterpolatedAsync($@"
-            UPDATE QueueTelemetry
-            SET QualitiesJson = json_set(QualitiesJson, {jsonPath}, {quality})
-            WHERE DataSourceId = {dataSourceId} AND Timestamp = {ts} AND IsSending = 0
-        ");
-
-        // Enforce buffer limits after every write
-        await EnforceBufferCapAsync(db);
+    /// <summary>Adds all readings of one poll tick of a source to the buffer, as one row.</summary>
+    public Task EnqueueTelemetryBatchAsync(string dataSourceId, DateTime timestamp, Dictionary<string, (double? Value, string Quality)> metrics)
+    {
+        if (metrics is { Count: > 0 }) Buffer.Enqueue(dataSourceId, timestamp, metrics);
+        return Task.CompletedTask;
     }
 
     /// <summary>
-    /// Enqueues a batch of metric readings for a single DataSourceId under the same timestamp
-    /// into the merged-metrics telemetry buffer with their quality statuses.
-    /// This prevents interleaving sync tasks from locking out partially enqueued metrics.
+    /// Takes up to batchSize rows for sending, oldest first. Every row must come back through
+    /// CompleteTelemetryBatchAsync or FailTelemetryBatchAsync.
     /// </summary>
-    public async Task EnqueueTelemetryBatchAsync(string dataSourceId, DateTime timestamp, Dictionary<string, (double? Value, string Quality)> metrics)
+    public Task<List<QueueTelemetry>> GetPendingTelemetryBatchAsync(int batchSize = 50) =>
+        Task.Run(() => Buffer.Claim(batchSize));
+
+    /// <summary>Removes rows the cloud took.</summary>
+    public Task CompleteTelemetryBatchAsync(IEnumerable<long> ids) => Task.Run(() => Buffer.Complete(ids));
+
+    /// <summary>Puts rows back after a failed upload; they are the first to be tried again.</summary>
+    public Task FailTelemetryBatchAsync(IEnumerable<long> ids) => Task.Run(() => Buffer.Fail(ids));
+
+    public Task<BufferStatus> GetBufferStatusAsync() => Task.Run(() => Buffer.Status());
+
+    public Task<long> CountPendingTelemetryAsync() => Task.Run(() => Buffer.PendingRows());
+
+    public Task<List<QueueTelemetry>> GetNewestPendingTelemetryAsync(int limit) => Task.Run(() => Buffer.Newest(limit));
+
+    /// <summary>Factory reset: deletes every waiting row, on disk and in memory.</summary>
+    public Task ClearTelemetryAsync() => Task.Run(() => Buffer.Clear());
+
+    // ── Buffer settings ──────────────────────────────────────────────────────
+
+    public async Task<BufferSettings> GetBufferSettingsAsync()
     {
-        if (metrics == null || metrics.Count == 0) return;
-
         using var db = new QueueDbContext();
-
-        // Truncate to millisecond precision — stable, consistent UNIQUE key
-        var ts = new DateTime(
-            timestamp.Year, timestamp.Month, timestamp.Day,
-            timestamp.Hour, timestamp.Minute, timestamp.Second,
-            timestamp.Millisecond, DateTimeKind.Utc);
-
-        // Build initial JSONs for a brand-new row
-        var initialMetricsDict = new Dictionary<string, double>();
-        var initialQualitiesDict = new Dictionary<string, string>();
-        foreach (var kvp in metrics)
-        {
-            if (kvp.Value.Value.HasValue)
-            {
-                initialMetricsDict[kvp.Key] = kvp.Value.Value.Value;
-            }
-            initialQualitiesDict[kvp.Key] = kvp.Value.Quality;
-        }
-
-        var initialMetrics = JsonSerializer.Serialize(initialMetricsDict);
-        var initialQualities = JsonSerializer.Serialize(initialQualitiesDict);
-
-        // Step 1: Insert a new row only if no row exists for this (stream, tick).
-        //         INSERT OR IGNORE silently skips if the UNIQUE constraint fires.
-        await db.Database.ExecuteSqlInterpolatedAsync($@"
-            INSERT OR IGNORE INTO QueueTelemetry (DataSourceId, Timestamp, MetricsJson, QualitiesJson, RetryCount, IsSending)
-            VALUES ({dataSourceId}, {ts}, {initialMetrics}, {initialQualities}, 0, 0)
-        ");
-
-        // Step 2 & 3: Merge the metrics and qualities into the existing row (in case it already existed and wasn't inserted).
-        var setParams = new List<object>();
-        var removeParams = new List<object>();
-        var qualityParams = new List<object>();
-
-        foreach (var kvp in metrics)
-        {
-            var jsonPath = "$." + kvp.Key;
-            if (kvp.Value.Value.HasValue)
-            {
-                setParams.Add(jsonPath);
-                setParams.Add(kvp.Value.Value.Value);
-            }
-            else
-            {
-                removeParams.Add(jsonPath);
-            }
-
-            qualityParams.Add(jsonPath);
-            qualityParams.Add(kvp.Value.Quality);
-        }
-
-        // Apply json_set for values
-        if (setParams.Count > 0)
-        {
-            var args = new List<object> { dataSourceId, ts };
-            var placeholders = new List<string>();
-            for (int i = 0; i < setParams.Count; i++)
-            {
-                placeholders.Add($"{{{args.Count}}}");
-                args.Add(setParams[i]);
-            }
-            string query = $@"
-                UPDATE QueueTelemetry
-                SET MetricsJson = json_set(MetricsJson, {string.Join(", ", placeholders)})
-                WHERE DataSourceId = {{0}} AND Timestamp = {{1}} AND IsSending = 0";
-            await db.Database.ExecuteSqlRawAsync(query, args.ToArray());
-        }
-
-        // Apply json_remove for null values
-        if (removeParams.Count > 0)
-        {
-            var args = new List<object> { dataSourceId, ts };
-            var placeholders = new List<string>();
-            for (int i = 0; i < removeParams.Count; i++)
-            {
-                placeholders.Add($"{{{args.Count}}}");
-                args.Add(removeParams[i]);
-            }
-            string query = $@"
-                UPDATE QueueTelemetry
-                SET MetricsJson = json_remove(MetricsJson, {string.Join(", ", placeholders)})
-                WHERE DataSourceId = {{0}} AND Timestamp = {{1}} AND IsSending = 0";
-            await db.Database.ExecuteSqlRawAsync(query, args.ToArray());
-        }
-
-        // Apply json_set for qualities
-        if (qualityParams.Count > 0)
-        {
-            var args = new List<object> { dataSourceId, ts };
-            var placeholders = new List<string>();
-            for (int i = 0; i < qualityParams.Count; i++)
-            {
-                placeholders.Add($"{{{args.Count}}}");
-                args.Add(qualityParams[i]);
-            }
-            string query = $@"
-                UPDATE QueueTelemetry
-                SET QualitiesJson = json_set(QualitiesJson, {string.Join(", ", placeholders)})
-                WHERE DataSourceId = {{0}} AND Timestamp = {{1}} AND IsSending = 0";
-            await db.Database.ExecuteSqlRawAsync(query, args.ToArray());
-        }
-
-        // Enforce buffer limits
-        await EnforceBufferCapAsync(db);
+        return await db.BufferSettings.AsNoTracking().FirstOrDefaultAsync() ?? new BufferSettings();
     }
 
-    /// <summary>
-    /// Enforces the row count cap (MaxBufferRows) and the age TTL (MaxBufferAge).
-    /// Oldest rows are pruned first to preserve recent data.
-    /// </summary>
-    private static async Task EnforceBufferCapAsync(QueueDbContext db)
+    public async Task SaveBufferSettingsAsync(BufferSettings settings)
     {
-        // 1. Row count cap
-        var count = await db.QueueTelemetry.CountAsync();
-        if (count > MaxBufferRows)
-        {
-            int excess = count - MaxBufferRows;
-            var toDelete = await db.QueueTelemetry
-                .Where(x => !x.IsSending)
-                .OrderBy(x => x.Timestamp)
-                .Take(excess)
-                .ToListAsync();
-            if (toDelete.Any())
-            {
-                db.QueueTelemetry.RemoveRange(toDelete);
-                var now = DateTime.UtcNow;
-                var lastTicks = Interlocked.Read(ref _lastBufferLossCriticalTicks);
-                if (now.Ticks - lastTicks >= TimeSpan.FromMinutes(15).Ticks)
-                {
-                    Interlocked.Exchange(ref _lastBufferLossCriticalTicks, now.Ticks);
-                    db.DiagnosticEvents.Add(new DiagnosticEvent
-                    {
-                        TimestampUtc = now,
-                        Level = "Critical",
-                        Category = typeof(QueueStorageService).FullName ?? nameof(QueueStorageService),
-                        EventCode = "BUFFER_DATA_LOSS",
-                        Message = $"Telemetry buffer exceeded {MaxBufferRows:N0} rows. {toDelete.Count:N0} oldest record(s) were discarded to preserve recent data.",
-                        Details = "The edge is producing telemetry faster than it can synchronize. Data loss has occurred."
-                    });
-                }
-                await db.SaveChangesAsync();
-            }
-        }
+        using var db = new QueueDbContext();
+        var existing = await db.BufferSettings.FirstOrDefaultAsync();
+        if (existing == null) db.BufferSettings.Add(existing = new BufferSettings());
+        existing.MaxBufferMb = settings.MaxBufferMb;
+        existing.MinFreeDiskMb = settings.MinFreeDiskMb;
+        existing.MemorySeconds = settings.MemorySeconds;
+        existing.BackfillRowsPerSecond = settings.BackfillRowsPerSecond;
+        await db.SaveChangesAsync();
+        // The Agent process (split mode) picks the change up by itself within 30 seconds.
+        await Task.Run(() => Buffer.ReloadLimits());
+    }
 
-        // 2. Age TTL
-        var cutoff = DateTime.UtcNow - MaxBufferAge;
-        var stale = await db.QueueTelemetry
-            .Where(x => x.Timestamp < cutoff && !x.IsSending)
-            .ToListAsync();
-        if (stale.Any())
+    private static BufferLimits LoadBufferLimits(string databasePath, MachineInfo machine, long usedBytes)
+    {
+        BufferSettings? settings = null;
+        try
         {
-            db.QueueTelemetry.RemoveRange(stale);
+            using var db = new QueueDbContext(databasePath);
+            settings = db.BufferSettings.AsNoTracking().FirstOrDefault();
+        }
+        catch (SqliteException)
+        {
+            // First start: the table does not exist yet. Automatic limits until the next reload.
+        }
+        return BufferProfiles.Resolve(settings ?? new BufferSettings(), machine, usedBytes);
+    }
+
+    private static void WriteBufferNotice(string databasePath, BufferNotice notice)
+    {
+        using var db = new QueueDbContext(databasePath);
+        db.DiagnosticEvents.Add(new DiagnosticEvent
+        {
+            TimestampUtc = DateTime.UtcNow,
+            Level = notice.Level,
+            Category = typeof(TelemetryBuffer).FullName ?? nameof(TelemetryBuffer),
+            EventCode = notice.Code,
+            Message = notice.Message,
+            Details = notice.Details,
+        });
+        db.SaveChanges();
+    }
+
+    // ── Rows the cloud refused ───────────────────────────────────────────────
+
+    /// <summary>Oldest refused rows are deleted above this count, so a wrong mapping cannot fill the disk.</summary>
+    public const int MaxRejectedRows = 10_000;
+
+    /// <summary>
+    /// Keeps rows the cloud refused, with its reason, and takes them out of the buffer. They are
+    /// stored before they leave the buffer, so a crash in between can only store one twice.
+    /// </summary>
+    public async Task SetTelemetryAsideAsync(IReadOnlyCollection<(QueueTelemetry Row, string Reason)> refused)
+    {
+        if (refused.Count == 0) return;
+        var now = DateTime.UtcNow;
+        using (var db = new QueueDbContext())
+        {
+            db.RejectedTelemetry.AddRange(refused.Select(r => new RejectedTelemetry
+            {
+                DataSourceId = r.Row.DataSourceId,
+                Timestamp = r.Row.Timestamp,
+                MetricsJson = r.Row.MetricsJson,
+                QualitiesJson = r.Row.QualitiesJson,
+                Reason = r.Reason.Length > 500 ? r.Reason[..500] : r.Reason,
+                RejectedAtUtc = now,
+            }));
             await db.SaveChangesAsync();
+            var deleted = await db.Database.ExecuteSqlAsync(
+                $"DELETE FROM RejectedTelemetry WHERE Id <= (SELECT MAX(Id) FROM RejectedTelemetry) - {MaxRejectedRows}");
+            if (deleted > 0) ReportRefusedLoss(deleted, now);
+        }
+        await CompleteTelemetryBatchAsync(refused.Select(r => r.Row.Id));
+    }
+
+    private readonly object _refusedLossLock = new();
+    private long _refusedLoss;
+    private DateTime _refusedLossReportedUtc;
+
+    private void ReportRefusedLoss(int rows, DateTime now)
+    {
+        long total;
+        lock (_refusedLossLock)
+        {
+            _refusedLoss += rows;
+            if (now - _refusedLossReportedUtc < TimeSpan.FromMinutes(15)) return;
+            (total, _refusedLoss, _refusedLossReportedUtc) = (_refusedLoss, 0, now);
+        }
+        Buffer.Report(new BufferNotice("Critical", "BUFFER_DATA_LOSS",
+            $"{total:N0} reading(s) the cloud refused were deleted, because only the newest {MaxRejectedRows:N0} are kept.",
+            "Look at the reasons on the Buffer page and correct the cause."));
+    }
+
+    // ── Upgrade from the QueueTelemetry table ────────────────────────────────
+
+    /// <summary>
+    /// Makes the buffer's tables in edge.db and moves the old queue. A full disk must not stop
+    /// the edge from starting: polling and the web page are what the operator needs to fix it. The old
+    /// rows stay safe in their table, and the work is tried again in the background until it is done.
+    /// Returns the background work, or null when everything was done at once.
+    /// </summary>
+    public static async Task<Task?> PrepareBufferAsync(string databasePath, TelemetryBuffer buffer, TimeSpan retryEvery, CancellationToken cancellationToken = default)
+    {
+        var written = new HashSet<long>();
+        DateTime? reportedUtc = null;
+        if (await TryAsync()) return null;
+        return Task.Run(async () =>
+        {
+            do { await Task.Delay(retryEvery, cancellationToken); }
+            while (!await TryAsync());
+        }, cancellationToken);
+
+        async Task<bool> TryAsync()
+        {
+            try
+            {
+                using var db = new QueueDbContext(databasePath);
+                await EnsureBufferTablesAsync(db);
+                await MoveOldQueueAsync(db, buffer, written);
+                return true;
+            }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or DbUpdateException or IOException or UnauthorizedAccessException)
+            {
+                if (DateTime.UtcNow - reportedUtc < TimeSpan.FromHours(1)) return false;
+                reportedUtc = DateTime.UtcNow;
+                buffer.Report(new BufferNotice("Error", "BUFFER_UPGRADE_WAITING",
+                    "Readings left by the previous version could not be moved to the new buffer. They are safe and will be moved when the disk can be written.", ex.Message));
+                return false;
+            }
         }
     }
 
     /// <summary>
-    /// Reads up to batchSize pending rows and marks them IsSending=true (in-flight lock).
-    /// Rows are returned oldest-first to preserve delivery order.
-    /// Batch size is larger (50) because each row now carries multiple metrics.
+    /// Moves rows an older version left in edge.db into the block files, oldest first. Each group
+    /// is on disk in its block before it is deleted here; after a crash in between, that group is
+    /// sent twice, which the cloud treats as the same readings. <paramref name="written"/>
+    /// remembers a group whose delete failed, so a retry does not write it to the full disk again.
     /// </summary>
-    public async Task<List<QueueTelemetry>> GetPendingTelemetryBatchAsync(int batchSize = 50)
+    public static async Task<int> MoveOldQueueAsync(QueueDbContext db, TelemetryBuffer buffer, HashSet<long>? written = null)
     {
-        using var db = new QueueDbContext();
-        var items = await db.QueueTelemetry
-            .AsNoTracking()
-            .Where(x => !x.IsSending)
-            .OrderBy(x => x.Timestamp)
-            .Take(batchSize)
-            .ToListAsync();
-
-        if (items.Any())
+        written ??= [];
+        var moved = 0;
+        while (true)
         {
-            var ids = items.Select(x => x.Id).ToList();
-            // Flag items in database as in-flight in a single query
-            await db.QueueTelemetry
-                .Where(x => ids.Contains(x.Id))
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.IsSending, true));
-
-            foreach (var item in items)
-            {
-                item.IsSending = true;
-            }
+            var rows = await db.QueueTelemetry.AsNoTracking().OrderBy(x => x.Timestamp).ThenBy(x => x.Id).Take(1_000).ToListAsync();
+            if (rows.Count == 0) return moved;
+            var ids = rows.Select(r => r.Id).ToList();
+            buffer.Import(rows.Where(r => !written.Contains(r.Id)).ToList());
+            written.UnionWith(ids);
+            await db.QueueTelemetry.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync();
+            written.Clear();
+            moved += rows.Count;
         }
-
-        return items;
     }
 
-    // Deletes items after successful transmission to PULSE Cloud
-    public async Task CompleteTelemetryBatchAsync(IEnumerable<int> ids)
-    {
-        using var db = new QueueDbContext();
-        await db.QueueTelemetry.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync();
-    }
-
-    // Handles transmission failure: increments retry and unlocks the items
-    public async Task FailTelemetryBatchAsync(IEnumerable<int> ids)
-    {
-        using var db = new QueueDbContext();
-        await db.QueueTelemetry
-            .Where(x => ids.Contains(x.Id))
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(x => x.RetryCount, x => x.RetryCount + 1)
-                .SetProperty(x => x.IsSending, false));
-    }
-
-    // Reset status on startup. Unconditionally clears every IsSending flag in both
-    // QueueTelemetry and OeeOutboxMessages — correct as a crash-recovery sweep run once at real
-    // process startup (nothing else has touched either queue yet), but not safe to call while
-    // other in-flight work may be genuinely mid-drain. InitializeAsync() calls this automatically
-    // exactly once per process (see the guard there). Public so a test that wants to explicitly
-    // simulate "the device restarted and is sweeping up crash artifacts" can invoke the sweep
-    // directly, without relying on a second InitializeAsync() call re-triggering it as a side
-    // effect (that side effect is intentionally guarded away for every OTHER caller — see
-    // InitializeCoreAsync's comment).
+    // Startup crash sweep: hands OEE messages that were being sent when the process died back to
+    // the sender. Not safe while a send is running, so InitializeAsync calls it once per process.
+    // Public so a test can simulate a restart. (Telemetry needs no sweep: "being sent" is only
+    // kept in memory.) A bulk UPDATE, because a row that disappears meanwhile must not fail the rest.
     public async Task ResetSendingStatusAsync()
     {
         using var db = new QueueDbContext();
-
-        // Bulk ExecuteUpdateAsync, not fetch-then-foreach-then-SaveChangesAsync: the old
-        // fetch/track/SaveChanges pattern snapshots rows client-side, then expects that exact
-        // row count to still be affected at commit time — if ANY of those rows gets deleted or
-        // completed by other in-flight work between the read and the write (a real possibility
-        // any time this runs while something else is genuinely mid-drain), EF raises
-        // DbUpdateConcurrencyException and the WHOLE batch (including every other, unrelated
-        // row) fails to reset. A bulk UPDATE has no such stale-snapshot expectation — it simply
-        // updates whatever currently matches, atomically, so a row disappearing concurrently is
-        // a no-op for that row rather than an exception for everything.
-        await db.QueueTelemetry
-            .Where(x => x.IsSending)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.IsSending, false));
-
         await db.OeeOutboxMessages
             .Where(x => x.IsSending)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.IsSending, false));
