@@ -18,9 +18,10 @@ namespace Pulse.Edge.Tests;
 public sealed class SyncServiceLaneTests : IAsyncLifetime
 {
     private const string Url = "http://localhost:3000";
-    private const string Late = """{"accepted":1,"rejected":0,"errors":[],"supports":["historical"]}""";
+    private const string Late = """{"accepted":1,"rejected":0,"errors":[],"supports":["historical","backlog-header"]}""";
+    private const string HeaderlessCloud = """{"accepted":1,"rejected":0,"errors":[],"supports":["historical"]}""";
     private const string OldCloud = """{"accepted":1,"rejected":0,"errors":[]}""";
-    private const string LatePaused = """{"accepted":0,"rejected":0,"errors":[],"supports":["historical"],"quota_exceeded":{"quota":"iot","history":"paused","since":"2026-12-01T00:00:00.000Z"}}""";
+    private const string LatePaused = """{"accepted":0,"rejected":0,"errors":[],"supports":["historical","backlog-header"],"quota_exceeded":{"quota":"iot","history":"paused","since":"2026-12-01T00:00:00.000Z"}}""";
 
     private sealed record Sent(string Source, DateTime Ts, bool Historical);
 
@@ -69,6 +70,11 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
         _config = (await _storage.GetDeviceConfigAsync())!;
         _config.ApiKey = "test-key";
         _sync = Restarted();
+        // The usual case: the edge has talked to this cloud before the outage.
+        await LiveAsync("HELLO");
+        await StepAsync();
+        _cloud.Requests.Clear();
+        _cloud.BacklogWaiting.Clear();
     }
 
     public async Task DisposeAsync()
@@ -183,9 +189,25 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_cloud_without_late_rows_gets_everything_oldest_first_and_unmarked()
+    public async Task Right_after_a_start_the_backlog_asks_first_which_cloud_this_is()
     {
-        _cloud.Answer = _ => (HttpStatusCode.Accepted, OldCloud);
+        // An older cloud would count the live reading before the backlog and lose a counter reset.
+        await BacklogAsync(5);
+        await LiveAsync();
+        _sync = Restarted();
+        await StepAsync();
+        await StepAsync();
+        Assert.Equal([5, 1], _cloud.Requests.Select(r => r.Count));
+        Assert.All(_cloud.Requests[0], r => Assert.True(r.Historical));
+        Assert.False(_cloud.Requests[1][0].Historical);
+    }
+
+    [Theory]
+    [InlineData(OldCloud)]
+    [InlineData(HeaderlessCloud)] // stores late rows, but would not keep its counters in time order
+    public async Task A_cloud_that_does_not_support_live_first_gets_everything_oldest_first_and_unmarked(string answer)
+    {
+        _cloud.Answer = _ => (HttpStatusCode.Accepted, answer);
         await LiveAsync();
         await StepAsync();
         Assert.False(_storage.CloudTakesLateRows);

@@ -33,7 +33,8 @@ public sealed record HistoryPauseNotice(string Quota, DateTime? SinceUtc);
 /// <summary>
 /// A telemetry upload's result, plus what the answer said: the history-paused notice, the rows
 /// the cloud refused (index in the batch, reason) while taking the rest, the text of a 400, and
-/// whether the cloud understands late rows (<c>historical: true</c>).
+/// whether the cloud understands live-first: late rows (<c>historical: true</c>) and the
+/// <c>X-Pulse-Backlog</c> header that keeps its counters in time order.
 /// </summary>
 public sealed record TelemetrySendOutcome(
     TelemetrySyncResult Result,
@@ -569,7 +570,7 @@ public class CloudClient
                     }
                 }
                 return new TelemetrySendOutcome(TelemetrySyncResult.Success, historyPause, res?.Errors,
-                    TakesLateRows: res?.Supports?.Contains("historical") == true);
+                    TakesLateRows: res?.Supports?.Contains("historical") == true && res.Supports.Contains("backlog-header"));
             }
             else if (response.StatusCode == HttpStatusCode.BadRequest) // 400 Bad Request
             {

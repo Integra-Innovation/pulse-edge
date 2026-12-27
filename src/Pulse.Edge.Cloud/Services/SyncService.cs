@@ -23,9 +23,8 @@ public class SyncService
     private const int MaxRequestBytes = 900_000;
     private static readonly TimeSpan PausedBacklogInterval = TimeSpan.FromMinutes(1);
 
-    // What the latest 202 said. True until the first one after a start: that request carries live
-    // rows, or backlog marked as late, and its answer tells which cloud this is.
-    private bool _cloudTakesLateRows = true;
+    // What the latest 202 said, null until the first one after a start.
+    private bool? _cloudTakesLateRows;
     private readonly Dictionary<string, DateTime> _newestSent = []; // per source, unmarked rows only
     private long _nextBacklogAt = long.MinValue;
 
@@ -144,11 +143,16 @@ public class SyncService
     /// </summary>
     public async Task<TelemetryStep> SyncTelemetryOnceAsync(DeviceConfig config, string baseUrl)
     {
-        if (!_cloudTakesLateRows)
+        if (_cloudTakesLateRows == false)
         {
             var oldestFirst = await _storageService.GetPendingTelemetryBatchAsync(MaxBatchRows);
             return oldestFirst.Count == 0 ? default : await SendAsync(config, baseUrl, oldestFirst, backlog: false);
         }
+
+        // Right after a start it is not known which cloud this is. An older one would count a live
+        // reading before the backlog and lose a counter reset, so the backlog asks first.
+        if (_cloudTakesLateRows == null && await _storageService.HasTelemetryBacklogAsync())
+            return await SendBacklogAsync(config, baseUrl, default);
 
         var live = await _storageService.GetLiveTelemetryBatchAsync(MaxBatchRows);
         var liveStep = default(TelemetryStep);
@@ -156,9 +160,15 @@ public class SyncService
         {
             liveStep = await SendAsync(config, baseUrl, live, backlog: false);
             // Not delivered, or the answer just told us to go oldest-first: the next round decides.
-            if (liveStep.BackOff || !_cloudTakesLateRows || string.IsNullOrEmpty(config.ApiKey)) return liveStep;
+            if (liveStep.BackOff || _cloudTakesLateRows != true || string.IsNullOrEmpty(config.ApiKey)) return liveStep;
         }
 
+        return await SendBacklogAsync(config, baseUrl, liveStep);
+    }
+
+    /// <summary>The next backlog rows, when their turn has come. Returns <paramref name="liveStep"/> when there is nothing to send.</summary>
+    private async Task<TelemetryStep> SendBacklogAsync(DeviceConfig config, string baseUrl, TelemetryStep liveStep)
+    {
         var now = _clock.GetTimestamp();
         if (now < _nextBacklogAt) return liveStep with { NextBacklogIn = _clock.GetElapsedTime(now, _nextBacklogAt) };
 
@@ -317,7 +327,7 @@ public class SyncService
     /// before the older ones arrived. Asked for every live request, because the backlog can end at any time.
     /// </summary>
     private async Task<bool> BacklogWaitsBehindAsync(bool backlog) =>
-        !backlog && _cloudTakesLateRows && await _storageService.HasTelemetryBacklogAsync();
+        !backlog && _cloudTakesLateRows != false && await _storageService.HasTelemetryBacklogAsync();
 
     private HashSet<long>? LateIds(List<QueueTelemetry> rows, bool backlog) => backlog ? rows.Where(IsLate).Select(r => r.Id).ToHashSet() : null;
 
