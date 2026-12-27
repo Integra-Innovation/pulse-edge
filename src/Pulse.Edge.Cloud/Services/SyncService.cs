@@ -157,20 +157,26 @@ public class SyncService
             {
                 case TelemetrySyncResult.Success:
                     _badRequestsInARow = 0;
-                    await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
-                    var refused = (outcome.RefusedRows ?? [])
-                        .Where(e => e.Index >= 0 && e.Index < part.Count)
-                        .DistinctBy(e => e.Index)
-                        .Select(e => (part[e.Index], e.Reason ?? string.Empty))
-                        .ToList();
-                    await _storageService.SetTelemetryAsideAsync(refused);
-                    await _storageService.CompleteTelemetryBatchAsync(part.Select(r => r.Id));
-                    _logger.LogInformation("[Sync] Sent {Count} telemetry records; {Refused} refused by the cloud and set aside.", part.Count - refused.Count, refused.Count);
+                    await SettleDeliveredAsync(config, part, outcome);
                     break;
 
                 case TelemetrySyncResult.ClientError when _badRequestsInARow >= MaxBadRowsInARow:
-                    // Single rows were refused one after another and nothing got through, so the
-                    // rows are not the problem: a proxy or a wrong address answers 400 to anything.
+                    // Single rows were refused one after another. Either they are all bad, or a proxy
+                    // or a wrong address answers 400 to anything. The newest row tells which.
+                    var waiting = part.Concat(parts.SelectMany(p => p)).ToList();
+                    if (waiting.Count > 1)
+                    {
+                        List<QueueTelemetry> newest = [waiting[^1]];
+                        var probe = await _cloudClient.SendTelemetryBatchWithOutcomeAsync(baseUrl, config.Id, config.ApiKey, newest);
+                        if (probe.Result == TelemetrySyncResult.Success)
+                        {
+                            _badRequestsInARow = 0;
+                            await SettleDeliveredAsync(config, newest, probe);
+                            parts.Clear();
+                            parts.Push(waiting[..^1]);
+                            break;
+                        }
+                    }
                     await PutBackAsync(part, parts);
                     if (_badRequestsInARow++ == MaxBadRowsInARow)
                     {
@@ -211,6 +217,20 @@ public class SyncService
             }
         }
         return new TelemetryStep(true, false);
+    }
+
+    /// <summary>Settles rows a 202 answered: refused ones are set aside with the reason, the rest leaves the buffer.</summary>
+    private async Task SettleDeliveredAsync(DeviceConfig config, List<QueueTelemetry> part, TelemetrySendOutcome outcome)
+    {
+        await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
+        var refused = (outcome.RefusedRows ?? [])
+            .Where(e => e.Index >= 0 && e.Index < part.Count)
+            .DistinctBy(e => e.Index)
+            .Select(e => (part[e.Index], e.Reason ?? string.Empty))
+            .ToList();
+        await _storageService.SetTelemetryAsideAsync(refused);
+        await _storageService.CompleteTelemetryBatchAsync(part.Select(r => r.Id));
+        _logger.LogInformation("[Sync] Sent {Count} telemetry records; {Refused} refused by the cloud and set aside.", part.Count - refused.Count, refused.Count);
     }
 
     /// <summary>Returns the failed part and everything not tried yet to the buffer.</summary>

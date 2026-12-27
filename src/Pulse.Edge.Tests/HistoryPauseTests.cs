@@ -352,6 +352,38 @@ public class SyncServiceHistoryPauseTests
         }
     }
 
+    private sealed class RefusesBadRows : System.Net.Http.HttpMessageHandler
+    {
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken ct)
+        {
+            var bad = (await request.Content!.ReadAsStringAsync(ct)).Contains("\"bad\"", StringComparison.Ordinal);
+            return new System.Net.Http.HttpResponseMessage(bad ? HttpStatusCode.BadRequest : HttpStatusCode.Accepted) { Content = new System.Net.Http.StringContent(bad ? "bad row" : Normal) };
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(10)]
+    public async Task Many_bad_rows_at_the_front_do_not_block_the_good_ones(int badRows)
+    {
+        var (storage, config, ds) = await Arrange();
+        try
+        {
+            await storage.ClearTelemetryAsync();
+            for (var i = 0; i < 300; i++) await storage.EnqueueTelemetryAsync(ds, T0.AddSeconds(i), i < badRows ? "bad" : "kw", i, "Good");
+            var service = new SyncService(NullLogger<SyncService>.Instance, storage, new CloudClient(NullLogger<CloudClient>.Instance, new RefusesBadRows()));
+            for (var i = 0; i < 3; i++) Assert.False((await service.SyncTelemetryOnceAsync(config, "http://localhost:3000")).BackOff);
+
+            Assert.Empty(await Rows(ds));
+            Assert.Equal(badRows, (await Refused(ds)).Count);
+        }
+        finally
+        {
+            using (var db = new QueueDbContext()) await db.RejectedTelemetry.ExecuteDeleteAsync();
+            await Cleanup(storage, ds);
+        }
+    }
+
     [Fact]
     public async Task A_failure_while_settling_leaves_the_rows_ready_to_be_sent_again()
     {

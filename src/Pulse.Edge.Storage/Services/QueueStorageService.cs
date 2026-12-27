@@ -953,6 +953,7 @@ public class QueueStorageService
     public static async Task<Task?> PrepareBufferAsync(string databasePath, TelemetryBuffer buffer, TimeSpan retryEvery, CancellationToken cancellationToken = default)
     {
         var written = new HashSet<long>();
+        DateTime? reportedUtc = null;
         if (await TryAsync()) return null;
         return Task.Run(async () =>
         {
@@ -971,6 +972,8 @@ public class QueueStorageService
             }
             catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or DbUpdateException or IOException or UnauthorizedAccessException)
             {
+                if (DateTime.UtcNow - reportedUtc < TimeSpan.FromHours(1)) return false;
+                reportedUtc = DateTime.UtcNow;
                 buffer.Report(new BufferNotice("Error", "BUFFER_UPGRADE_WAITING",
                     "Readings left by the previous version could not be moved to the new buffer. They are safe and will be moved when the disk can be written.", ex.Message));
                 return false;
