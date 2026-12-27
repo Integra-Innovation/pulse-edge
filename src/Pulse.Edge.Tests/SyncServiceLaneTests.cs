@@ -265,6 +265,20 @@ public sealed class SyncServiceLaneTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task After_an_outage_that_ended_every_request_in_a_timeout_they_grow_back_to_full_size()
+    {
+        await _storage.SaveBufferSettingsAsync(new BufferSettings { BackfillRowsPerSecond = 500 });
+        await BacklogAsync(5000, metrics: "{\"kw\":\"" + new string('x', 1000) + "\"}");
+        _cloud.OnRequest = _ => throw new TaskCanceledException();
+        for (var i = 0; i < 12; i++) { await StepAsync(); _clock.Advance(TimeSpan.FromSeconds(3)); }
+        Assert.True(_cloud.Bytes[^1] < 11_000);
+
+        _cloud.OnRequest = _ => _clock.Advance(TimeSpan.FromMilliseconds(100));
+        for (var i = 0; i < 9; i++) { await StepAsync(); _clock.Advance(TimeSpan.FromSeconds(1)); }
+        Assert.True(_cloud.Bytes.Skip(12).Max() > 400_000);
+    }
+
+    [Fact]
     public async Task A_reading_older_than_a_day_is_never_sent_as_current()
     {
         // The source was refused for days, so nothing newer of it was ever sent.

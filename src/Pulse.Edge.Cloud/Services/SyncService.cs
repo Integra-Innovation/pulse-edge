@@ -367,9 +367,11 @@ public class SyncService
     /// </summary>
     private void FitRequestToLine(int size, TelemetrySyncResult result, TimeSpan took)
     {
-        if (size < MinRequestBytes) return; // slow for another reason than its size
         if (result == TelemetrySyncResult.TimedOut || (result == TelemetrySyncResult.Success && took > SlowRequest))
-            _requestBytes = Math.Max(MinRequestBytes, Math.Min(_requestBytes, size) / 2);
+        {
+            // A small request is slow for another reason than its size.
+            if (size >= MinRequestBytes) _requestBytes = Math.Max(MinRequestBytes, Math.Min(_requestBytes, size) / 2);
+        }
         else if (result == TelemetrySyncResult.Success && took < SlowRequest / 4 && size > _requestBytes / 2)
             _requestBytes = Math.Min(MaxRequestBytes, _requestBytes * 2);
     }
