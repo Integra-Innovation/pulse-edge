@@ -79,20 +79,7 @@ $$\text{EffectiveInterval} = \text{BaseInterval} \times 2^{\min(\text{Consecutiv
 ---
 
 ## 5. Local Database Store-and-Forward Schema
-Buffered data is stored in the local SQLite table `QueueTelemetry`:
-
-```sql
-CREATE TABLE IF NOT EXISTS QueueTelemetry (
-    Id            INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-    DataSourceId  TEXT    NOT NULL,
-    Timestamp     TEXT    NOT NULL,
-    MetricsJson   TEXT    NOT NULL DEFAULT '{}',
-    QualitiesJson TEXT    NOT NULL DEFAULT '{}',
-    RetryCount    INTEGER NOT NULL DEFAULT 0,
-    IsSending     INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (DataSourceId, Timestamp)
-);
-```
+Buffered data waits in memory and then in block files, see [telemetry_buffer.md](telemetry_buffer.md).
 
 ### Dynamic Batch Merging
 To prevent race conditions with the background `SyncService` (where the sync worker grabs a row before all sequential tag reads under the same timestamp are completed), drivers aggregate all readings in memory and call:

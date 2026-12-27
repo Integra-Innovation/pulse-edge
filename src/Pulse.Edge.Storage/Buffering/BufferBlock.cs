@@ -83,6 +83,7 @@ internal sealed class BufferBlock : IDisposable
                 try
                 {
                     File.Move(temp, path, overwrite: false);
+                    File.Delete(temp + "-journal"); // empty, and it would keep the old name
                     var block = new BufferBlock(seq, path);
                     block.Refresh();
                     return block;

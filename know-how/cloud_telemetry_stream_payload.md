@@ -87,9 +87,9 @@ The telemetry endpoint accepts a JSON array of telemetry frames. Each frame repr
 
 ## Store-and-Forward Sync Flow
 
-1. **Local Buffering:** Raw metrics polled from device drivers are merged by data source ID and written to the local SQLite database (`QueueTelemetry` table).
-2. **Batch Syncing:** The [SyncService](file:///Users/jirawuth/Projects/pulse-edge/src/Pulse.Edge.Cloud/Services/SyncService.cs) reads up to 100 pending rows, flags them as in-flight (`IsSending = true`), and transmits them in a single batch to `/edge/telemetry`.
+1. **Local Buffering:** Raw metrics polled from device drivers are merged by data source ID and kept in the local buffer ([telemetry_buffer.md](telemetry_buffer.md)).
+2. **Batch Syncing:** The [SyncService](file:///Users/jirawuth/Projects/pulse-edge/src/Pulse.Edge.Cloud/Services/SyncService.cs) reads up to 100 pending rows, oldest first, and transmits them in a single batch to `/edge/telemetry`.
 3. **Completion & Clean-up:**
-   - On `202 Accepted` with `rejected = 0`: The edge deletes the corresponding rows from the SQLite queue.
-   - On Partial Rejection: The service logs the rejected frame indices and reasons, deleting the successfully accepted ones.
-   - On Connection Failure: The agent rolls back the in-flight flag (`IsSending = false`), increments the retry counter, and waits before re-attempting transmission.
+   - On `202 Accepted` with `rejected = 0`: The edge removes the rows from the buffer.
+   - On Partial Rejection: The refused rows are set aside with the reason (Buffer page), the others are removed. On a `400` the whole batch is set aside.
+   - On Connection Failure: The rows stay in the buffer and are the first to be tried again after a short wait.
