@@ -38,14 +38,10 @@ internal static class TestDatabaseBootstrap
         db.Database.ExecuteSqlRaw("DELETE FROM OeeOutboxMessages;");
         db.Database.ExecuteSqlRaw("DELETE FROM OeeChannels;");
 
-        // Same persistence problem hits QueueTelemetry: QueueStorageServiceTests is the
-        // only test that ever writes to it, and GetPendingTelemetryBatchAsync returns only
-        // the oldest 100 unsent rows ordered by timestamp. Any row stuck behind IsSending
-        // from an earlier crashed/killed run (never cleaned up because the test only
-        // deletes rows matching ITS OWN freshly-generated dataSourceId) sits in front of
-        // every future run's brand-new row forever, since new rows always sort last by
-        // timestamp — eventually starving that test out of its own top-100 window. Purge it
-        // at the same suite-start point as the OEE tables above.
-        db.Database.ExecuteSqlRaw("DELETE FROM QueueTelemetry;");
+        // The telemetry buffer persists the same way: rows left by an earlier run would be claimed
+        // ahead of a test's own.
+        db.Database.ExecuteSqlRaw("DELETE FROM RejectedTelemetry;");
+        db.Database.ExecuteSqlRaw("DELETE FROM BufferSettings;");
+        new QueueStorageService().ClearTelemetryAsync().GetAwaiter().GetResult();
     }
 }

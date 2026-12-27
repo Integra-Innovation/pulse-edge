@@ -23,7 +23,7 @@ public class SyncService
         _cloudClient = cloudClient;
     }
 
-    // Runs indefinitely in the background to sync SQLite records to PULSE Cloud
+    // Runs indefinitely in the background to send buffered records to PULSE Cloud
     public async Task StartSyncLoopAsync(string deviceId, string apiKey, CancellationToken stoppingToken)
     {
         _logger.LogInformation("PULSE Cloud Sync loop started.");
@@ -72,7 +72,7 @@ public class SyncService
                 {
                     if (!isSyncCurrentlyPaused)
                     {
-                        _logger.LogWarning("[Sync] Cloud sync has been paused by the user. Telemetry is buffering inside SQLite.");
+                        _logger.LogWarning("[Sync] Cloud sync has been paused by the user. Telemetry is kept in the local buffer.");
                         isSyncCurrentlyPaused = true;
                     }
                 }
@@ -82,7 +82,7 @@ public class SyncService
                 _logger.LogError(ex, "Unexpected error in Sync Service worker loop.");
             }
 
-            // If no data was present in the queues, sleep for 2 seconds before polling SQLite again
+            // If no data was present in the queues, sleep for 2 seconds before looking again
             if (!processedAnyData)
             {
                 await Task.Delay(2000, stoppingToken);
@@ -111,10 +111,10 @@ public class SyncService
     }
 
     /// <summary>
-    /// Sends one pending telemetry batch and settles it: per-batch semantics are unchanged.
-    /// A 202 deletes the batch even when the cloud paused history (accepted = 0 is expected
+    /// Sends one pending telemetry batch and settles it. A 202 removes the batch from the buffer,
+    /// except that rows the cloud refused inside it are set aside with the reason. This holds even when the cloud paused history (accepted = 0 is expected
     /// then; a retry would be dropped the same way, so there is no paused backlog to keep).
-    /// 400 drops it, 401 keeps it and marks the key revoked, anything else keeps it for retry.
+    /// 400 sets the whole batch aside, 401 keeps it and marks the key revoked, anything else keeps it for retry.
     /// </summary>
     public async Task<TelemetryStep> SyncTelemetryOnceAsync(Pulse.Edge.Storage.Models.DeviceConfig config, string baseUrl)
     {
@@ -127,16 +127,23 @@ public class SyncService
         switch (outcome.Result)
         {
             case TelemetrySyncResult.Success:
-                // Delete from local queue database
+                var refused = (outcome.RefusedRows ?? [])
+                    .Where(e => e.Index >= 0 && e.Index < telemetryBatch.Count)
+                    .DistinctBy(e => e.Index)
+                    .Select(e => (telemetryBatch[e.Index], e.Reason ?? string.Empty))
+                    .ToList();
+                await _storageService.SetTelemetryAsideAsync(refused);
                 await _storageService.CompleteTelemetryBatchAsync(ids);
-                _logger.LogInformation("[Sync] Successfully synced and cleared {Count} telemetry records.", telemetryBatch.Count);
+                _logger.LogInformation("[Sync] Sent {Count} telemetry records; {Refused} refused by the cloud and set aside.", telemetryBatch.Count - refused.Count, refused.Count);
                 await ApplyHistoryPauseAsync(config, outcome.HistoryPause);
                 return new TelemetryStep(true, false);
 
             case TelemetrySyncResult.ClientError:
-                // Remove from outbox because they are malformed and won't succeed on retry
-                await _storageService.CompleteTelemetryBatchAsync(ids);
-                _logger.LogError("[Sync] Telemetry upload failed with ClientError (400). Cleared {Count} records to avoid blocking the queue.", telemetryBatch.Count);
+                // The cloud refused the request itself, so the same request would fail again and block
+                // everything behind it. Set the rows aside instead of deleting them.
+                var reason = string.IsNullOrWhiteSpace(outcome.Error) ? "The cloud refused the whole request (400)." : $"The cloud refused the whole request (400): {outcome.Error}";
+                await _storageService.SetTelemetryAsideAsync(telemetryBatch.Select(x => (x, reason)).ToList());
+                _logger.LogError("[Sync] Telemetry upload refused (400). {Count} records were set aside so they do not block the buffer.", telemetryBatch.Count);
                 return new TelemetryStep(true, false);
 
             case TelemetrySyncResult.Unauthorized:

@@ -21,7 +21,10 @@ public class QueueDbContext : DbContext
     }
 
     public DbSet<DeviceConfig> DeviceConfigs => Set<DeviceConfig>();
+    /// <summary>The queue table of older versions. Emptied at startup (MoveOldQueueAsync); telemetry now waits in block files.</summary>
     public DbSet<QueueTelemetry> QueueTelemetry => Set<QueueTelemetry>();
+    public DbSet<BufferSettings> BufferSettings => Set<BufferSettings>();
+    public DbSet<RejectedTelemetry> RejectedTelemetry => Set<RejectedTelemetry>();
     public DbSet<DriverAdapter> DriverAdapters => Set<DriverAdapter>();
     public DbSet<DataSource> DataSources => Set<DataSource>();
     public DbSet<DataPoint> DataPoints => Set<DataPoint>();
@@ -105,6 +108,8 @@ public class QueueDbContext : DbContext
         // QueueStorageService, so a table built by EnsureCreated also accepts rows written
         // without this column (older code paths, raw inserts).
         modelBuilder.Entity<DeviceConfig>().Property(x => x.HistoryPausedQuota).HasDefaultValue(string.Empty);
+
+        modelBuilder.Entity<BufferSettings>().Property(x => x.Id).ValueGeneratedNever();
 
         modelBuilder.Entity<OeeChannel>().HasIndex(x => x.ExternalId).IsUnique();
         modelBuilder.Entity<OeeOutboxMessage>().HasIndex(x => new { x.ChannelId, x.Seq }).IsUnique();

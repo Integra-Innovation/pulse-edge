@@ -9,6 +9,7 @@ using Pulse.Edge.Agent.Services;
 using Pulse.Edge.Cloud.Services;
 using Pulse.Edge.Storage;
 using Pulse.Edge.Storage.Models;
+using Pulse.Edge.Storage.Services;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -143,7 +144,7 @@ public static class SettingsEndpoints
         });
 
         // POST /api/settings/factory-reset - Deletes all configurations and resets the edge agent to factory settings
-        routes.MapPost("/api/settings/factory-reset", async (IEnumerable<IHostedService> hostedServices, HttpContext context) =>
+        routes.MapPost("/api/settings/factory-reset", async (IEnumerable<IHostedService> hostedServices, [FromServices] QueueStorageService storageService, HttpContext context) =>
         {
             if (!context.User.IsInRole("Admin")) return Results.Forbid();
 
@@ -154,6 +155,9 @@ public static class SettingsEndpoints
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM OeeOutboxMessages;");
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM OeeChannels;");
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM QueueTelemetry;");
+                await db.Database.ExecuteSqlRawAsync("DELETE FROM RejectedTelemetry;");
+                await db.Database.ExecuteSqlRawAsync("DELETE FROM BufferSettings;");
+                await storageService.ClearTelemetryAsync();
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM DriverAdapters;");
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM DataSources;");
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM DataPoints;");

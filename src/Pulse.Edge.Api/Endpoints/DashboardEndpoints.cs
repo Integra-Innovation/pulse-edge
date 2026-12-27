@@ -25,7 +25,7 @@ public static class DashboardEndpoints
 
             var config = await db.DeviceConfigs.FirstOrDefaultAsync();
 
-            int pendingTelemetryCount = await db.QueueTelemetry.CountAsync();
+            long pendingTelemetryCount = await storageService.CountPendingTelemetryAsync();
             int pendingOeeCount = await db.OeeOutboxMessages.CountAsync();
 
             // Pairing credentials are Admin-only once an admin exists (paired or not). During initial

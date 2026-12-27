@@ -29,8 +29,15 @@ public enum TelemetrySyncResult
 /// </summary>
 public sealed record HistoryPauseNotice(string Quota, DateTime? SinceUtc);
 
-/// <summary>A telemetry upload's result plus the history-paused notice, if the 202 carried one.</summary>
-public sealed record TelemetrySendOutcome(TelemetrySyncResult Result, HistoryPauseNotice? HistoryPause = null);
+/// <summary>
+/// A telemetry upload's result, plus what the answer said: the history-paused notice, the rows
+/// the cloud refused (index in the batch, reason) while taking the rest, and the text of a 400.
+/// </summary>
+public sealed record TelemetrySendOutcome(
+    TelemetrySyncResult Result,
+    HistoryPauseNotice? HistoryPause = null,
+    IReadOnlyList<CloudClient.TelemetryResponseError>? RefusedRows = null,
+    string? Error = null);
 
 public enum OeeSyncResult
 {
@@ -550,13 +557,13 @@ public class CloudClient
                         }
                     }
                 }
-                return new TelemetrySendOutcome(TelemetrySyncResult.Success, historyPause);
+                return new TelemetrySendOutcome(TelemetrySyncResult.Success, historyPause, res?.Errors);
             }
             else if (response.StatusCode == HttpStatusCode.BadRequest) // 400 Bad Request
             {
                 var err = await response.Content.ReadAsStringAsync();
                 _logger.LogError("[Cloud Sync] Telemetry batch rejected with 400 Bad Request. Error: {Error}", err);
-                return new TelemetrySendOutcome(TelemetrySyncResult.ClientError);
+                return new TelemetrySendOutcome(TelemetrySyncResult.ClientError, Error: err);
             }
             else if (response.StatusCode == HttpStatusCode.Unauthorized) // 401 Unauthorized
             {

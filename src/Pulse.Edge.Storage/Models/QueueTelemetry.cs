@@ -2,9 +2,10 @@ using System;
 
 namespace Pulse.Edge.Storage.Models;
 
+/// <summary>One telemetry row waiting for the cloud: a source's readings at one moment.</summary>
 public class QueueTelemetry
 {
-    public int Id { get; set; }
+    public long Id { get; set; }
     public string DataSourceId { get; set; } = string.Empty;  // e.g. "DS001"
     public DateTime Timestamp { get; set; }                    // Poll-tick UTC timestamp (ms precision)
     public string MetricsJson { get; set; } = "{}";           // e.g. {"temperature":85.3,"good_count":142}
